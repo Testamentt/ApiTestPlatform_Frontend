@@ -25,8 +25,8 @@ describe('cases API 端点契约', () => {
   })
 
   it('createCase POST /cases 且携带 operation_id', () => {
-    createCase({ name: 'httpbin-get', method: 'GET', path: '/get', operation_id: 'httpbin_get' })
-    expect(apiPost).toHaveBeenCalledWith('/cases', expect.objectContaining({ operation_id: 'httpbin_get' }))
+    createCase({ name: 'booking-tickets', method: 'GET', path: '/tickets', operation_id: 'booking_tickets' })
+    expect(apiPost).toHaveBeenCalledWith('/cases', expect.objectContaining({ operation_id: 'booking_tickets' }))
   })
 
   it('getCase GET /cases/{id}', () => {
