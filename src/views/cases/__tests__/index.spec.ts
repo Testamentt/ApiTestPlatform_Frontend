@@ -4,7 +4,6 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { defineComponent, h, type VNode, type VNodeChild } from 'vue'
 import CasesView from '@/views/cases/index.vue'
 import type { Page, TestCase } from '@/types'
-
 // why：扣分原因是「分数可追问」的唯一出口——后端有专门的评分单测，前端这里必须证明
 // 它真的被渲染出来了，否则 tooltip 写错、绑错字段、被 v-if 判空都无人发现。
 const mocks = vi.hoisted(() => ({
@@ -40,16 +39,18 @@ vi.mock('@/api/cases', () => ({
 function makeCase(over: Partial<TestCase> = {}): TestCase {
   return {
     id: 1,
-    name: '获取账户-正向',
+    name: '票务列表-正向',
     method: 'GET',
-    path: '/account/getAccount',
-    operation_id: 'getAccountUsingGET',
+    path: '/tickets',
+    operation_id: 'booking_tickets',
     params: null,
     body: null,
     expected_status: 200,
     assertions: [{ path: 'status_code', op: 'eq', value: 200 }],
     status: 'draft',
     source: 'ai',
+    case_type: 'positive',
+    headers: null,
     trust_score: 90,
     quality_flags: null,
     reviewer: null,
@@ -120,6 +121,96 @@ const TooltipStub = defineComponent({
   },
 })
 
+/**
+ * 弹窗桩：只有 visible 时才渲染内容。
+ *
+ * why 不能桩成 true：新建/编辑表单在真实页面里也是「点了才出现」，
+ * 若让弹窗常驻，打开前的默认值断言就会在表单还没重置的情况下误通过。
+ */
+const DialogStub = defineComponent({
+  props: { modelValue: { type: Boolean, default: false } },
+  setup(props, { slots }) {
+    return () =>
+      props.modelValue
+        ? h('div', { class: 'dialog-stub' }, [slots.default?.(), slots.footer?.()])
+        : h('div', { class: 'dialog-closed' })
+  },
+})
+
+/**
+ * 表单桩：跳过真实校验，直接放行。
+ *
+ * why：本文件测的是「提交了哪些字段」，必填校验另有后端 schema 与真实交互兜底；
+ * 让校验桩恒通过，用例才能聚焦在 payload 上。
+ */
+const FormStub = defineComponent({
+  setup(_props, { slots, expose }) {
+    expose({ validate: () => Promise.resolve(true) })
+    return () => h('div', { class: 'form-stub' }, slots.default?.())
+  },
+})
+
+/** 表单项桩：把 label 落成 data-label，方便按「前置条件」这类中文标签定位表单控件。 */
+const FormItemStub = defineComponent({
+  props: { label: { type: String, default: '' } },
+  setup(props, { slots }) {
+    return () => h('div', { class: 'form-item', 'data-label': props.label }, slots.default?.())
+  },
+})
+
+/** 下拉桩：用原生 select 双向绑定，让 setValue 能真实触发 v-model。 */
+const SelectStub = defineComponent({
+  props: { modelValue: { type: String, default: '' } },
+  emits: ['update:modelValue'],
+  setup(props, { emit, slots }) {
+    return () =>
+      h(
+        'select',
+        {
+          value: props.modelValue,
+          onChange: (event: Event) =>
+            emit('update:modelValue', (event.target as HTMLSelectElement).value),
+        },
+        slots.default?.(),
+      )
+  },
+})
+
+const OptionStub = defineComponent({
+  props: { label: { type: String, default: '' }, value: { type: String, default: '' } },
+  setup(props) {
+    return () => h('option', { value: props.value }, props.label)
+  },
+})
+
+const InputStub = defineComponent({
+  props: { modelValue: { type: String, default: '' } },
+  emits: ['update:modelValue'],
+  setup(props, { emit }) {
+    return () =>
+      h('input', {
+        value: props.modelValue,
+        onInput: (event: Event) =>
+          emit('update:modelValue', (event.target as HTMLInputElement).value),
+      })
+  },
+})
+
+const ButtonStub = defineComponent({
+  emits: ['click'],
+  setup(_props, { slots, emit }) {
+    return () => h('button', { onClick: () => emit('click') }, slots.default?.())
+  },
+})
+
+/** 标签桩：type/size 落到原生属性上，让「反向用例不该是成功色」这类断言可读。 */
+const TagStub = defineComponent({
+  props: { type: { type: String, default: '' } },
+  setup(props, { slots }) {
+    return () => h('span', { class: 'tag-stub', 'data-type': props.type }, slots.default?.())
+  },
+})
+
 function mountView(): ReturnType<typeof mount> {
   return mount(CasesView, {
     global: {
@@ -133,14 +224,15 @@ function mountView(): ReturnType<typeof mount> {
         }),
         'el-tooltip': TooltipStub,
         'el-pagination': true,
-        'el-select': true,
-        'el-option': true,
-        'el-button': true,
-        'el-input': true,
+        'el-tag': TagStub,
+        'el-select': SelectStub,
+        'el-option': OptionStub,
+        'el-button': ButtonStub,
+        'el-input': InputStub,
         'el-input-number': true,
-        'el-dialog': true,
-        'el-form': true,
-        'el-form-item': true,
+        'el-dialog': DialogStub,
+        'el-form': FormStub,
+        'el-form-item': FormItemStub,
         StatusTag: true,
       },
       directives: { loading: { mounted: () => undefined } },
@@ -207,5 +299,139 @@ describe('用例列表：信任度扣分原因', () => {
 
     // why：后端可能写入空列表，v-if 必须按 length 判而非按 null 判
     expect(view.find('.quality-tip').exists()).toBe(false)
+  })
+})
+
+/** 按按钮文案找按钮：Element Plus 的按钮没有稳定的可读 id，文案是唯一稳定锚点。 */
+function buttonByText(view: ReturnType<typeof mount>, text: string) {
+  const button = view.findAll('button').find((node) => node.text().includes(text))
+  if (!button) throw new Error(`未找到按钮：${text}`)
+  return button
+}
+
+/**
+ * 读下拉当前值。
+ *
+ * why 显式传 HTMLSelectElement 泛型：wrapper.element 的默认类型只有 Node 的成员，
+ * 不标注就拿不到 value；这是 vue-test-utils 的 find 泛型入口，不是类型断言绕过。
+ */
+function selectedCaseType(view: ReturnType<typeof mount>): string {
+  return view.find<HTMLSelectElement>('[data-label="前置条件"] select').element.value
+}
+
+describe('用例前置条件 case_type', () => {
+  beforeEach(() => {
+    Object.values(mocks).forEach((fn) => fn.mockReset())
+    mocks.listCases.mockResolvedValue(pageOf([makeCase()]))
+    mocks.createCase.mockResolvedValue(makeCase())
+    mocks.updateCase.mockResolvedValue(makeCase())
+  })
+
+  it('列表把 case_type 渲染成中文标签，反向用例不与正向同色', async () => {
+    mocks.listCases.mockResolvedValue(
+      pageOf([
+        makeCase({
+          case_type: 'missing_resource',
+          name: '票务详情-资源不存在',
+          path: '/tickets/999999',
+        }),
+      ]),
+    )
+
+    const view = mountView()
+    await flushPromises()
+
+    const cell = view.find('.table-stub [data-label="类型"]')
+    expect(cell.exists()).toBe(true)
+    expect(cell.text()).toBe('资源不存在')
+
+    // why：反向用例若标成成功色，审核人会当成正常用例放过——颜色本身是语义的一部分
+    expect(cell.find('.tag-stub').attributes('data-type')).not.toBe('success')
+  })
+
+  it('后端新增未知 case_type 时原样回显，不渲染成空白', async () => {
+    // why：枚举由后端定义，前端是后升级的一侧——回显原文才能让「契约漂移」被看见，
+    // 直接丢弃会让整列空白，看起来像数据丢了
+    mocks.listCases.mockResolvedValue(
+      pageOf([makeCase({ case_type: 'rate_limited' as TestCase['case_type'] })]),
+    )
+
+    const view = mountView()
+    await flushPromises()
+
+    expect(view.find('.table-stub [data-label="类型"]').text()).toBe('rate_limited')
+  })
+
+  it('新建用例不选前置条件时，提交值为 positive', async () => {
+    const view = mountView()
+    await flushPromises()
+
+    await buttonByText(view, '新建用例').trigger('click')
+    await flushPromises()
+
+    // 弹窗默认值本身也要是 positive，而不是只在提交时兜底
+    expect(selectedCaseType(view)).toBe('positive')
+
+    await buttonByText(view, '保存').trigger('click')
+    await flushPromises()
+
+    expect(mocks.createCase).toHaveBeenCalledTimes(1)
+    expect(mocks.createCase.mock.calls[0][0]).toMatchObject({ case_type: 'positive' })
+  })
+
+  it('新建用例切换下拉后，提交值随之为所选类型', async () => {
+    const view = mountView()
+    await flushPromises()
+
+    await buttonByText(view, '新建用例').trigger('click')
+    await flushPromises()
+
+    await view.find('[data-label="前置条件"] select').setValue('invalid_token')
+    await buttonByText(view, '保存').trigger('click')
+    await flushPromises()
+
+    expect(mocks.createCase.mock.calls[0][0]).toMatchObject({ case_type: 'invalid_token' })
+  })
+
+  it('编辑时回填原有 case_type，切换后按新值提交', async () => {
+    mocks.listCases.mockResolvedValue(pageOf([makeCase({ case_type: 'anonymous' })]))
+
+    const view = mountView()
+    await flushPromises()
+
+    await buttonByText(view, '编辑').trigger('click')
+    await flushPromises()
+    // why：编辑不回填会让「只想改个路径」的保存把已有前置条件悄悄改回 positive
+    expect(selectedCaseType(view)).toBe('anonymous')
+
+    await view.find('[data-label="前置条件"] select').setValue('missing_resource')
+    await buttonByText(view, '保存').trigger('click')
+    await flushPromises()
+
+    expect(mocks.updateCase.mock.calls[0][1]).toMatchObject({ case_type: 'missing_resource' })
+  })
+
+  it('headers 只读展示：可见占位符原文，但提交 payload 不带 headers', async () => {
+    mocks.listCases.mockResolvedValue(
+      pageOf([makeCase({ case_type: 'invalid_token', headers: { Authorization: '<INVALID_TOKEN>' } })]),
+    )
+
+    const view = mountView()
+    await flushPromises()
+
+    await buttonByText(view, '编辑').trigger('click')
+    await flushPromises()
+
+    const headersItem = view.find('[data-label="鉴权头"]')
+    expect(headersItem.exists()).toBe(true)
+    expect(headersItem.text()).toContain('Authorization: <INVALID_TOKEN>')
+    // why：给输入框就会有人把真实密钥填进去（后端白名单只为「占位符」开口）
+    expect(headersItem.find('input').exists()).toBe(false)
+
+    await buttonByText(view, '保存').trigger('click')
+    await flushPromises()
+
+    // why：不传 headers 才是「不改」，否则只读展示会变成一次覆盖写
+    expect(mocks.updateCase.mock.calls[0][1]).not.toHaveProperty('headers')
   })
 })

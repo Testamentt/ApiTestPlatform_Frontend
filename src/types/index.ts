@@ -30,6 +30,15 @@ export interface ApiErrorBody {
 export type CaseStatus = 'draft' | 'active' | 'archived'
 /** 用例来源 */
 export type CaseSource = 'manual' | 'ai' | 'swagger'
+
+/**
+ * 用例前置条件类型（对齐 app/models/enums.py CaseType）。
+ *
+ * why 需要单独一列：不加它时，「期望 401/404 的反向用例」与「期望 200 的正向用例」
+ * 在数据上长得一模一样——执行层只会按同一套有效 token 渲染请求。审核人看不出
+ * 这条反向断言是设计出来的，会当成脏数据改掉。
+ */
+export type CaseTypeValue = 'positive' | 'anonymous' | 'invalid_token' | 'missing_resource'
 /** 执行/生成任务状态 */
 export type TaskStatus = 'pending' | 'running' | 'success' | 'failed'
 
@@ -47,6 +56,8 @@ export interface CaseCreate {
   body?: Record<string, unknown> | null
   expected_status?: number
   assertions?: unknown[] | null
+  /** 缺省时后端按 positive 落库（与加列前的存量行为一致） */
+  case_type?: CaseTypeValue
 }
 
 export interface CaseUpdate {
@@ -58,6 +69,7 @@ export interface CaseUpdate {
   body?: Record<string, unknown> | null
   expected_status?: number | null
   assertions?: unknown[] | null
+  case_type?: CaseTypeValue | null
 }
 
 /**
@@ -81,6 +93,13 @@ export interface TestCase {
   assertions: unknown[] | null
   status: CaseStatus
   source: CaseSource
+  /** 前置条件类型：positive=带有效 token，其余三种验「该被拒/验签失败/资源不存在」 */
+  case_type: CaseTypeValue
+  /**
+   * 鉴权头占位符（后端只放行「一个键 + 占位符值」）。
+   * why 前端只读：它是给执行层看的元数据，手填表单项等于把真实凭据写进用例的入口。
+   */
+  headers: Record<string, string> | null
   /** 0-100，AI 用例逐条计算（手工用例=100） */
   trust_score: number
   /** 扣分原因；手工用例为 null */
