@@ -30,7 +30,7 @@ Vue 3 + TypeScript + Vite + Element Plus + Pinia 的接口测试平台前端（�
 - AI 生成：粘贴/上传 Swagger 文档 → 异步生成 → 草稿审核激活；「0 草稿」不按成功处理，给 warning 并展开「跳过/被拒明细」（`skipped_detail` / `rejected_detail`），能逐条看到被跳过的 operation_id 与拒绝原因。
 - 契约对齐：统一响应解包、Bearer token 注入、authGuard 路由守卫、类型对齐后端 Pydantic schema，`vue-tsc` 参与构建门禁；`active` 用例内容变更被后端语义闸降级回 `draft` 时，界面提示需重新审核。
 - 轮询治理：`src/utils/polling.ts` 是纯函数（基准 2 s；页面隐藏暂停；连续失败按 2 s→4 s→…→30 s 退避；连续 5 次失败停止并提示手动刷新；单会话 30 min，只累计可见时间），组件只做接线。
-- 质量门禁：9 个 `__tests__` 文件、64 个组件 / store / 工具 / API 契约单测（Vitest + @vue/test-utils + jsdom）；CI 用 `pnpm run test:ci` 产出 `reports/junit.xml`，逐用例结果发 Checks / PR 注释并归档 14 天。
+- 质量门禁：10 个 `__tests__` 文件、73 个组件 / store / 工具 / API 契约单测（Vitest + @vue/test-utils + jsdom）；CI 用 `pnpm run test:ci` 产出 `reports/junit.xml`，逐用例结果发 Checks / PR 注释并归档 14 天。
 
 ## 3. 技术栈
 
@@ -51,7 +51,7 @@ Vue 3 + TypeScript + Vite + Element Plus + Pinia 的接口测试平台前端（�
 ```bash
 pnpm install
 pnpm dev            # http://localhost:5173（/api、/docs 代理到后端 8000）
-pnpm test           # 单元测试门禁：64 用例（9 文件），不落文件
+pnpm test           # 单元测试门禁：73 用例（10 文件），不落文件
 pnpm run test:ci    # CI 同款：额外产出 reports/junit.xml（JUnit XML，已 gitignore）
 pnpm build          # vue-tsc 类型检查 + vite 构建 → dist/
 ```
@@ -60,8 +60,11 @@ pnpm build          # vue-tsc 类型检查 + vite 构建 → dist/
   `testplatform-dev-token`（后端 dev 默认值），或写入本地 `.env` 的 `VITE_API_TOKEN`。
 - **后端前置**：需先启动后端（`uvicorn app.main:app --port 8000`）。dev 走 Vite 代理同源访问，
   不依赖后端 CORS 配置。
-- **被测系统**：任务执行 / AI 生成需要后端侧的被测服务（本地 mock：`python scripts/mock_target.py`；
-  或管伊佳 ERP）。接入方式见 [backend README](https://github.com/Testamentt/ApiTestPlatform_Backend)。
+- **被测系统**：任务执行 / AI 生成需要后端侧的被测服务。默认被测系统为票多星票务平台 bookingAPI
+  （`http://127.0.0.1:8088/api`，Spring Boot，统一响应封套 `{code, message, data}`，JWT 走
+  `Authorization: Bearer <token>`）；离线兜底是 `scripts/mock_target.py` 的票多星兼容 mock
+  （`http://127.0.0.1:9999/api`，同一批端点与响应形状）。接入方式见
+  [backend README](https://github.com/Testamentt/ApiTestPlatform_Backend)。
 
 ## 5. 容器化部署
 
@@ -122,7 +125,7 @@ src/
 ├── types/        # 类型对齐后端 Pydantic schema
 ├── utils/        # polling（轮询策略纯函数）、时间/截断格式化
 ├── styles/       # 设计 token（接口信号台） + Element Plus 主题覆盖
-└── test/         # vitest 全局 setup（用例在 src/**/__tests__/：9 文件 64 用例）
+└── test/         # vitest 全局 setup（用例在 src/**/__tests__/：10 文件 73 用例）
 
 # 以下是仓库根目录里与容器化部署相关的文件
 deploy/nginx.conf  # 容器站点配置：静态托管 + SPA 回退 + /api、/docs 反代到 api:8000
