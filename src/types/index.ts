@@ -220,6 +220,17 @@ export interface GenerateSummary {
   skipped_detail?: string[]
   /** 生成链路超时：任务级预算耗尽时置 true，并留进度快照 */
   timed_out?: boolean
+  /**
+   * 部分失败结论（后端已判好，消费方直接用）。
+   * why 必须消费它：`draft_created > 0` 不等于「全部成功」——若部分接口被语义校验拒掉，
+   * 只按草稿数判成就会弹绿色「生成完成」，用户以为交付完整。后端注释明确写了
+   * 「消费方（前端/报表）只关心……这里一次判完，语义唯一」，前端不读就是契约漂移。
+   */
+  partial?: boolean
+  /** 被拒接口数（与 rejected 同源的独立键，后端单列以便消费方直接读） */
+  failed_operations?: number
+  /** LLM 输出被脱敏的片段数（>0 说明用例内容被改写过，需提示用户核对） */
+  redacted?: number
   prompt_version?: string
   cost_total?: number
 }

@@ -25,6 +25,7 @@
     "preview": "vite preview",
     "test": "vitest run",
     "test:ci": "vitest run --reporter=default --reporter=junit --outputFile=reports/junit.xml",
+    "test:coverage": "vitest run --coverage",
     "test:watch": "vitest",
     "check:encoding": "node scripts/check-encoding.mjs"
   },
@@ -41,6 +42,7 @@
     "@types/js-yaml": "^4.0.9",
     "@types/node": "^22.10.0",
     "@vitejs/plugin-vue": "^5.2.3",
+    "@vitest/coverage-v8": "^3.2.7",
     "@vue/test-utils": "^2.4.6",
     "jsdom": "^26.0.0",
     "sass-embedded": "^1.100.0",

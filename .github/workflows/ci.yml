@@ -43,6 +43,17 @@ jobs:
         # why：走 CI 专用脚本而非 pnpm test——单测同时产出 JUnit XML，供 Checks 发布与归档，
         # 本地 `pnpm test` 保持无副作用（不落文件）；用例数以 vitest 输出为准，不在此写死
         run: pnpm run test:ci
+      - name: 覆盖率门槛（vite.config.ts thresholds）
+        # why 单独一步跑覆盖率：test:ci 只出 JUnit（快、无插桩），覆盖率需要 v8 插桩会慢一些。
+        # 阈值写在 vite.config.ts 的 test.coverage.thresholds——不达标时 vitest 以非零码退出，
+        # 门禁自然生效。此前这个仓库完全没有覆盖率门禁，未测试代码可以无感堆积。
+        run: pnpm run test:coverage
+      - name: 构建（vue-tsc -b 类型门禁 + vite build 产物验证）
+        # why 构建本身就是凭证门禁：vite.config.ts 里对 production 模式做了断言——
+        # 只要 .env 里出现 VITE_API_TOKEN，构建直接失败。为什么不在这里 grep dist：
+        # UI 提示文案（AppLayout 的「本地 dev 默认 xxx」）与凭证赋值在产物里是同一个字符串，
+        # grep 分不开，只能误判；源头断言才能精确表达「不许把 token 打进产物」。
+        run: pnpm build
       - name: 发布逐用例结果（Checks / PR 注释）
         # why hashFiles 守卫：用例收集期崩溃时不产出 junit.xml，直接发布会掩盖真正的失败原因；
         # why continue-on-error：结果发布是辅助通道，权限/服务抖动不应把已通过的测试门禁判红
@@ -59,5 +70,3 @@ jobs:
           path: reports/
           if-no-files-found: ignore
           retention-days: 14
-      - name: 构建（vue-tsc -b 类型门禁 + vite build 产物验证）
-        run: pnpm build

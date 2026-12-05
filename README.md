@@ -30,7 +30,7 @@ Vue 3 + TypeScript + Vite + Element Plus + Pinia 的接口测试平台前端（�
 - AI 生成：粘贴/上传 Swagger 文档 → 异步生成 → 草稿审核激活；「0 草稿」不按成功处理，给 warning 并展开「跳过/被拒明细」（`skipped_detail` / `rejected_detail`），能逐条看到被跳过的 operation_id 与拒绝原因。
 - 契约对齐：统一响应解包、Bearer token 注入、authGuard 路由守卫、类型对齐后端 Pydantic schema，`vue-tsc` 参与构建门禁；`active` 用例内容变更被后端语义闸降级回 `draft` 时，界面提示需重新审核。
 - 轮询治理：`src/utils/polling.ts` 是纯函数（基准 2 s；页面隐藏暂停；连续失败按 2 s→4 s→…→30 s 退避；连续 5 次失败停止并提示手动刷新；单会话 30 min，只累计可见时间），组件只做接线。
-- 质量门禁：10 个 `__tests__` 文件、73 个组件 / store / 工具 / API 契约单测（Vitest + @vue/test-utils + jsdom）；CI 用 `pnpm run test:ci` 产出 `reports/junit.xml`，逐用例结果发 Checks / PR 注释并归档 14 天。
+- 质量门禁：12 个 `__tests__` 文件、83 个组件 / store / 工具 / API 契约单测（Vitest + @vue/test-utils + jsdom）；CI 用 `pnpm run test:ci` 产出 `reports/junit.xml`，`pnpm run test:coverage` 跑覆盖率门槛（`vite.config.ts` 的 `test.coverage.thresholds`：lines/statements 70、functions 50，当前实测 73.31%），逐用例结果发 Checks / PR 注释并归档 14 天。
 
 ## 3. 技术栈
 
@@ -50,14 +50,18 @@ Vue 3 + TypeScript + Vite + Element Plus + Pinia 的接口测试平台前端（�
 
 ```bash
 pnpm install
-pnpm dev            # http://localhost:5173（/api、/docs 代理到后端 8000）
-pnpm test           # 单元测试门禁：73 用例（10 文件），不落文件
-pnpm run test:ci    # CI 同款：额外产出 reports/junit.xml（JUnit XML，已 gitignore）
-pnpm build          # vue-tsc 类型检查 + vite 构建 → dist/
+pnpm dev             # http://localhost:5173（/api、/docs 代理到后端 8000）
+pnpm test            # 单元测试门禁：83 用例（12 文件），不落文件
+pnpm run test:ci     # CI 同款：额外产出 reports/junit.xml（JUnit XML，已 gitignore）
+pnpm run test:coverage # 覆盖率门槛（vite.config.ts thresholds，实测 73.31%）
+pnpm build           # vue-tsc 类型检查 + vite 构建 → dist/
 ```
 
 - **访问令牌**：后端已启用 Bearer 鉴权。首次使用在顶栏「令牌」或仪表盘空态输入
-  `testplatform-dev-token`（后端 dev 默认值），或写入本地 `.env` 的 `VITE_API_TOKEN`。
+  `testplatform-dev-token`（后端 dev 默认值）。
+  > why 不能写进 `.env`：`import.meta.env.VITE_API_TOKEN` 会被 Vite 在**构建期**静态替换成
+  > 字面量并打进 `dist/` 的 JS——凭证随之分发给每个访客。构建配置里已加断言：只要构建期
+  > 检测到该变量就直接失败。令牌只允许运行时输入。
 - **后端前置**：需先启动后端（`uvicorn app.main:app --port 8000`）。dev 走 Vite 代理同源访问，
   不依赖后端 CORS 配置。
 - **被测系统**：任务执行 / AI 生成需要后端侧的被测服务。默认被测系统为票多星票务平台 bookingAPI
@@ -153,7 +157,7 @@ Dockerfile         # 两阶段镜像：Node 构建 → nginx 托管 dist
 
 | 现象 | 处理方式 |
 | :--- | :--- |
-| 接口返回 401 / 403 | 顶栏「令牌」输入 `testplatform-dev-token`（后端 dev 默认），或写入本地 `.env` 的 `VITE_API_TOKEN` |
+| 接口返回 401 / 403 | 顶栏「令牌」输入 `testplatform-dev-token`（后端 dev 默认）。令牌只支持运行时输入——`.env` 里的 `VITE_API_TOKEN` 已废弃，构建期检测到会直接失败 |
 | 页面空白 / 请求失败 | 先启动后端 `uvicorn app.main:app --port 8000`；dev 走 Vite 代理同源访问，不依赖后端 CORS |
 | `pnpm install` 报版本不符 | 项目锁定 `pnpm@10.6.5`（packageManager），先 `corepack enable` 或安装对应版本 |
 | 刷新 `/cases`、`/tasks` 返回 404 | 容器内 nginx 已配 SPA 回退（`try_files $uri $uri/ /index.html`）；自建 nginx 需照抄 `deploy/nginx.conf` |
@@ -165,7 +169,7 @@ Dockerfile         # 两阶段镜像：Node 构建 → nginx 托管 dist
 本项目由个人维护，以开源方式提供：后端与前端是两个独立仓库，各自 CI、各自提交。
 
 - 缺陷与建议走 Issue（页面与交互提本仓，接口语义提后端仓库）；补丁走 PR，需通过 `pnpm test`、`pnpm run test:ci` 与 `pnpm build`。
-- 复用前请先开 Issue 说明用途与预期维护方式；仓库未单列 LICENSE 文件，授权范围与维护边界需逐例确认。
+- 复用前请先开 Issue 说明用途与预期维护方式；本仓库为 **MIT** 许可（见 [LICENSE](LICENSE)），维护边界需逐例确认。
 
 ## 12. 相关文档
 

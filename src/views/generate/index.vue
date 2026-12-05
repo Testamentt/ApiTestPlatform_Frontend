@@ -93,11 +93,34 @@ function startPolling(taskId: number): void {
       if (task.status === 'success' || task.status === 'failed') {
         stopPolling()
         if (task.status === 'success') {
-          // why："0 草稿"不是成功观感：全部被跳过/拒绝时必须给 warning + 指向明细，
-          // 否则用户看到绿色提示以为用例已入库
-          const created = (task.result_summary as GenerateSummary | null)?.draft_created ?? 0
-          if (created > 0) {
-            ElMessage.success(`用例生成完成：新增 ${created} 条草稿（防幻觉护栏：默认 draft）`)
+          // why 判成品级提示要分三档，而不是只看 draft_created > 0：
+          // ① 超时（timed_out）——预算耗尽时未跑到的接口根本没被处理，报「完成」是误导；
+          // ② 部分失败（partial）——有接口被语义校验拒掉，草稿数照样 > 0，
+          //    只按数量判就会弹绿色成功，用户以为全量交付；
+          // ③ 真·全部成功。
+          // 后端在 result_summary 里已经把这几个结论判好了（partial / timed_out 都是独立键），
+          // 前端不消费就是契约漂移。
+          const s = (task.result_summary as GenerateSummary | null) ?? {}
+          const created = s.draft_created ?? 0
+          if (s.timed_out) {
+            ElMessage.warning(
+              `生成超时中断：已产出 ${created} 条草稿，未跑到的接口需重新生成（可查看下方进度快照）`,
+            )
+            void loadDrafts()
+          } else if (s.partial) {
+            ElMessage.warning(
+              `生成部分完成：新增 ${created} 条草稿，${s.failed_operations ?? 0} 个接口被拒，` +
+                `请查看下方"跳过/被拒明细"`,
+            )
+            void loadDrafts()
+          } else if (created > 0) {
+            // why："0 草稿"不是成功观感：全部被跳过/拒绝时必须给 warning + 指向明细，
+            // 否则用户看到绿色提示以为用例已入库
+            const redacted = s.redacted ?? 0
+            const suffix = redacted > 0 ? `；${redacted} 处内容已脱敏，请核对` : ''
+            ElMessage.success(
+              `用例生成完成：新增 ${created} 条草稿（防幻觉护栏：默认 draft）${suffix}`,
+            )
             void loadDrafts()
           } else {
             ElMessage.warning('生成任务结束但未产生任何草稿用例，请查看下方"跳过/被拒明细"')
