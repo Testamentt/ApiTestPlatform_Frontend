@@ -10,13 +10,13 @@ import vue from '@vitejs/plugin-vue'
 // why：dev 走 Vite 代理把 /api 与 /docs 转发到后端。后端 CORS 白名单默认为空（不发 CORS 头），
 // 同源代理规避跨域。报告不再走 /static（后端已摘除无鉴权静态面），
 // 改为带 Authorization 取 /api/v1/tasks/{id}/report 后本地 blob 打开。
-export default defineConfig(({ mode }) => {
+export default defineConfig(({ command, mode }) => {
   // why 构建期断言而不是 CI 里 grep dist：`import.meta.env.*` 会被 Vite 静态替换成字面量，
   // 一旦 .env 里配了 VITE_API_TOKEN，token 就成了 bundle 里的可用凭证——任何能打开页面的人
   // 都能提取它调通全部业务接口。grep 产物无法区分「凭证赋值」与「UI 提示文案里提到该字符串」
   // （本仓 AppLayout / dashboard 的说明文字就写着同一个串），所以必须在源头拦：
   // 只要构建期看到这个变量就直接失败，让「写进 .env」这件事无法悄悄生效。
-  if (mode === 'production') {
+  if (command === 'build' || mode === 'production') {
     const env = loadEnv(mode, process.cwd(), 'VITE_')
     if (env.VITE_API_TOKEN) {
       throw new Error(
