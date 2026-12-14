@@ -105,9 +105,47 @@ describe('handleResponseError', () => {
     expect(ElMessage.error).toHaveBeenCalled()
   })
 
-  it('422（FastAPI detail 数组，无业务 message）用状态码兜底文案', async () => {
+  it('422（FastAPI detail 数组，无业务 message）提取字段校验明细并保留 detail', async () => {
     await expect(
-      handleResponseError(makeError({ status: 422, body: { detail: [{ loc: ['body'], msg: 'field required' }] } })),
-    ).rejects.toMatchObject({ code: 'HTTP_422' })
+      handleResponseError(
+        makeError({ status: 422, body: { detail: [{ loc: ['body', 'name'], msg: 'field required' }] } }),
+      ),
+    ).rejects.toMatchObject({
+      code: 'HTTP_422',
+      message: 'name: field required',
+      detail: [{ loc: ['body', 'name'], msg: 'field required' }],
+    })
+    expect(ElMessage.error).toHaveBeenCalledWith('name: field required')
+  })
+
+  it('responseType=text 返回 JSON 错误字符串时也能解析业务 code 与 detail', async () => {
+    await expect(
+      handleResponseError(
+        makeError({
+          status: 404,
+          body: JSON.stringify({ code: 'REPORT_NOT_FOUND', message: '报告不存在', detail: '尚未落盘' }),
+        }),
+      ),
+    ).rejects.toMatchObject({
+      code: 'REPORT_NOT_FOUND',
+      message: '报告不存在（尚未落盘）',
+      detail: '尚未落盘',
+    })
+    expect(ElMessage.error).toHaveBeenCalledWith('报告不存在（尚未落盘）')
+  })
+
+  it('413 请求体过大给出明确兜底文案；silentError 时不弹全局 toast', async () => {
+    await expect(handleResponseError(makeError({ status: 413 }))).rejects.toMatchObject({
+      code: 'HTTP_413',
+      message: '请求体超过大小上限',
+    })
+    vi.clearAllMocks()
+
+    const silentErr = {
+      config: { silentError: true },
+      response: undefined,
+    } as unknown as AxiosError
+    await expect(handleResponseError(silentErr)).rejects.toMatchObject({ code: 'HTTP_NETWORK' })
+    expect(ElMessage.error).not.toHaveBeenCalled()
   })
 })

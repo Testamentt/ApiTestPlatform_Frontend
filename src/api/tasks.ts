@@ -31,3 +31,8 @@ export function cancelTask(id: number): Promise<Task> {
 export function retryTask(id: number): Promise<Task> {
   return apiPost<Task>(`/tasks/${id}/retry`)
 }
+
+/** 基于既有任务强制重新执行（保留历史任务与报告） */
+export function rerunTask(id: number): Promise<Task> {
+  return apiPost<Task>(`/tasks/${id}/rerun`)
+}

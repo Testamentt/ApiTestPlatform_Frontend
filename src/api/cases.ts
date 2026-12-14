@@ -2,6 +2,7 @@
 // 用例 API（对齐 backend/app/api/v1/cases.py）
 import { apiDelete, apiGet, apiPost, apiPut } from './index'
 import type {
+  BatchCaseResult,
   CaseCreate,
   CaseUpdate,
   ConfirmResult,
@@ -36,4 +37,21 @@ export function deleteCase(id: number): Promise<void> {
 /** 人工审核 draft→active（防幻觉护栏：仅人工路径可置 active） */
 export function confirmCase(id: number, reviewer: string): Promise<ConfirmResult> {
   return apiPost<ConfirmResult>(`/cases/${id}/confirm`, { reviewer })
+}
+
+/** 归档用例（幂等，自动脱离执行池） */
+export function archiveCase(id: number): Promise<ConfirmResult> {
+  return apiPost<ConfirmResult>(`/cases/${id}/archive`)
+}
+
+export function batchConfirmCases(caseIds: number[], reviewer: string): Promise<BatchCaseResult> {
+  return apiPost<BatchCaseResult>('/cases/batch/confirm', { case_ids: caseIds, reviewer })
+}
+
+export function batchArchiveCases(caseIds: number[]): Promise<BatchCaseResult> {
+  return apiPost<BatchCaseResult>('/cases/batch/archive', { case_ids: caseIds })
+}
+
+export function batchDeleteCases(caseIds: number[]): Promise<BatchCaseResult> {
+  return apiPost<BatchCaseResult>('/cases/batch/delete', { case_ids: caseIds })
 }

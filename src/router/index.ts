@@ -19,16 +19,22 @@ const routes: RouteRecordRaw[] = [
     meta: { title: '用例管理', requiresToken: true },
   },
   {
-    path: '/tasks',
-    name: 'tasks',
-    component: () => import('@/views/tasks/index.vue'),
-    meta: { title: '任务执行', requiresToken: true },
-  },
-  {
     path: '/generate',
     name: 'generate',
     component: () => import('@/views/generate/index.vue'),
     meta: { title: 'AI 生成', requiresToken: true },
+  },
+  {
+    path: '/impact',
+    name: 'impact',
+    component: () => import('@/views/impact/index.vue'),
+    meta: { title: '变更影响', requiresToken: true },
+  },
+  {
+    path: '/tasks',
+    name: 'tasks',
+    component: () => import('@/views/tasks/index.vue'),
+    meta: { title: '任务执行', requiresToken: true },
   },
   { path: '/:pathMatch(.*)*', redirect: '/dashboard' },
 ]
