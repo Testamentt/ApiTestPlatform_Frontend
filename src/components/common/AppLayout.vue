@@ -2,11 +2,10 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, type Component } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { Document, Key, MagicStick, Odometer, SetUp, Tickets } from '@element-plus/icons-vue'
+import { DataAnalysis, Document, Key, MagicStick, Odometer, SetUp, Tickets } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
-import { getHealth } from '@/api'
+import { useHealthStore } from '@/stores/health'
 import { useUserStore } from '@/stores/user'
-import type { HealthRead } from '@/types'
 
 interface NavItem {
   path: string
@@ -18,17 +17,18 @@ interface NavItem {
 const navItems: NavItem[] = [
   { path: '/dashboard', label: '仪表盘', icon: Odometer },
   { path: '/cases', label: '用例管理', icon: Tickets },
-  { path: '/tasks', label: '任务执行', icon: SetUp },
   { path: '/generate', label: 'AI 生成', icon: MagicStick },
+  { path: '/impact', label: '变更影响', icon: DataAnalysis },
+  { path: '/tasks', label: '任务执行', icon: SetUp },
 ]
 
 const route = useRoute()
 const router = useRouter()
 const userStore = useUserStore()
+const healthStore = useHealthStore()
 
-// ---- 后端健康指示（30s 轮询；/health 免鉴权） ----
-const health = ref<HealthRead | null>(null)
-let healthTimer: number | undefined
+// ---- 后端健康指示（由共享 Store 单定时器 30s 轮询；/health 免鉴权） ----
+const health = computed(() => healthStore.health)
 
 const healthText = computed(() => {
   if (!health.value) return '后端离线'
@@ -39,20 +39,11 @@ const healthClass = computed(() => {
   return health.value.status === 'ok' ? 'is-ok' : 'is-degraded'
 })
 
-async function refreshHealth(): Promise<void> {
-  try {
-    health.value = await getHealth()
-  } catch {
-    health.value = null
-  }
-}
-
 onMounted(() => {
-  void refreshHealth()
-  healthTimer = window.setInterval(() => void refreshHealth(), 30_000)
+  healthStore.startPolling()
 })
 onBeforeUnmount(() => {
-  if (healthTimer) window.clearInterval(healthTimer)
+  healthStore.stopPolling()
 })
 
 // ---- 令牌配置弹窗（MVP 无登录页，令牌即唯一凭证） ----
@@ -137,6 +128,11 @@ function openApiDocs(): void {
             <span class="health-strip__dot" :class="health.db === 'up' ? 'is-ok' : 'is-down'" />
             <span class="health-strip__label">Redis</span>
             <span class="health-strip__dot" :class="health.redis === 'up' ? 'is-ok' : 'is-down'" />
+            <span class="health-strip__label">Worker</span>
+            <span
+              class="health-strip__dot"
+              :class="health.worker === 'up' || health.worker === 'skipped' ? 'is-ok' : 'is-down'"
+            />
           </div>
 
           <el-tooltip content="打开后端 Swagger 文档">
