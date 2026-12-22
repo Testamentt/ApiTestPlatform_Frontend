@@ -122,4 +122,25 @@ describe('dashboard 统计口径', () => {
     expect(store.token).toBe('my-token') // trim 后写入
     expect(mocks.success).toHaveBeenCalled()
   })
+
+  it('健康胶囊与 Worker 行正确反映 status=degraded 与 worker/queue_depth', async () => {
+    mocks.getHealth.mockResolvedValue({
+      status: 'degraded',
+      db: 'up',
+      redis: 'up',
+      worker: 'down',
+      queue_depth: 4,
+    })
+    const { useUserStore } = await import('@/stores/user')
+    const wrapper = mountView()
+    useUserStore().setToken('t')
+    await flushPromises()
+
+    const pill = wrapper.find('.health-pill')
+    expect(pill.classes()).toContain('is-down')
+    expect(pill.classes()).not.toContain('degraded')
+    expect(wrapper.text()).toContain('Worker')
+    expect(wrapper.text()).toContain('down')
+    expect(wrapper.text()).toContain('积压 4')
+  })
 })

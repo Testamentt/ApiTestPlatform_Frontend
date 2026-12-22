@@ -10,6 +10,7 @@ import type { GenerateSummary, GenerationTask } from '@/types'
 // 这里锁住三档提示与去抖/轮询接线，避免以后又退化成「看数量」。
 
 const mocks = vi.hoisted(() => ({
+  routeQuery: {} as Record<string, string>,
   createGeneration: vi.fn(),
   getGeneration: vi.fn(),
   listCases: vi.fn(),
@@ -18,6 +19,10 @@ const mocks = vi.hoisted(() => ({
   success: vi.fn(),
   warning: vi.fn(),
   error: vi.fn(),
+}))
+
+vi.mock('vue-router', () => ({
+  useRoute: () => ({ query: mocks.routeQuery }),
 }))
 
 vi.mock('@/api/generate', () => ({
@@ -141,5 +146,64 @@ describe('generate 终态判定', () => {
     )
     expect(mocks.success).toHaveBeenCalled()
     expect(String(mocks.success.mock.calls[0][0])).toContain('脱敏')
+  })
+
+  it('使用不重叠 setTimeout 轮询且支持同一 operation_id 多条被拒明细渲染', async () => {
+    let resolvePoll!: (v: GenerationTask) => void
+    mocks.getGeneration.mockImplementationOnce(
+      () =>
+        new Promise<GenerationTask>((resolve) => {
+          resolvePoll = resolve
+        }),
+    )
+    const wrapper = mountView()
+    const vm = wrapper.vm as unknown as {
+      genTask: GenerationTask | null
+      startPolling: (id: number) => void
+    }
+    vm.genTask = makeTask('running', null)
+    vm.startPolling(1)
+
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(mocks.getGeneration).toHaveBeenCalledTimes(1)
+    // 慢请求未返回前，再推进 4s 也不得发出重叠轮询
+    await vi.advanceTimersByTimeAsync(4000)
+    expect(mocks.getGeneration).toHaveBeenCalledTimes(1)
+
+    resolvePoll(
+      makeTask('success', {
+        draft_created: 0,
+        rejected: 2,
+        rejected_cases: 2,
+        failed_operations: 0,
+        partial: true,
+        rejected_detail: [
+          { operation_id: 'dupOp', reason: '语义校验未通过: err1' },
+          { operation_id: 'dupOp', reason: '语义校验未通过: err2' },
+        ],
+      }),
+    )
+    await flushPromises()
+    expect(wrapper.findAll('.gen-rejected__item')).toHaveLength(2)
+  })
+
+  it('路由携带 operation_ids 时自动预填定向接口输入框', async () => {
+    mocks.routeQuery = { operation_ids: 'opA,opB' }
+    const wrapper = mountView()
+    await flushPromises()
+    const vm = wrapper.vm as unknown as { operationIdsText: string }
+    expect(vm.operationIdsText).toBe('opA,opB')
+    mocks.routeQuery = {}
+  })
+
+  it('failed 且 timed_out=true 时仍提示超时中断并刷新已产出草稿', async () => {
+    const wrapper = mountView()
+    await runPolling(
+      wrapper,
+      makeTask('failed', { draft_created: 2, timed_out: true }),
+    )
+    expect(mocks.warning).toHaveBeenCalled()
+    expect(String(mocks.warning.mock.calls[0][0])).toContain('超时中断')
+    expect(mocks.listCases).toHaveBeenCalledTimes(2)
   })
 })

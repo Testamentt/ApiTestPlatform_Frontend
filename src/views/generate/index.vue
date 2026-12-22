@@ -1,6 +1,7 @@
 <!-- 本项目编码格式：UTF-8（无 BOM）。 -->
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { MagicStick, Refresh } from '@element-plus/icons-vue'
 import yaml from 'js-yaml'
@@ -9,10 +10,18 @@ import { createGeneration, getGeneration } from '@/api/generate'
 import { confirmCase, listCases } from '@/api/cases'
 import StatusTag from '@/components/common/StatusTag.vue'
 import { formatTime, truncate } from '@/utils/format'
+import {
+  POLL_MAX_CONSECUTIVE_ERRORS,
+  POLL_MAX_DURATION_MS,
+  nextDelay,
+  shouldKeepPolling,
+} from '@/utils/polling'
 import type { GenerateSummary, GenerationTask, TestCase } from '@/types'
 
 // 与后端 swagger.max_upload_bytes 一致的前端预检上限（此处镜像后端配置契约）
 const MAX_DOC_BYTES = 2_000_000
+
+const route = useRoute()
 
 // ---- Swagger 文档输入 ----
 const docText = ref('')
@@ -23,6 +32,10 @@ const submitting = ref(false)
 function handleFileChange(file: UploadFile): void {
   const raw = file.raw
   if (!raw) return
+  if (raw.size > MAX_DOC_BYTES) {
+    ElMessage.error('文档超过 2MB 上限（对应后端 swagger.max_upload_bytes），请先裁剪后再上传')
+    return
+  }
   const reader = new FileReader()
   reader.onload = () => {
     docText.value = String(reader.result ?? '')
@@ -40,7 +53,7 @@ function parseDocument(): Record<string, unknown> | null {
     ElMessage.warning('请先粘贴或上传 Swagger/OpenAPI 3.x 文档')
     return null
   }
-  if (text.length > MAX_DOC_BYTES) {
+  if (new TextEncoder().encode(text).length > MAX_DOC_BYTES) {
     ElMessage.error('文档超过 2MB 上限（对应后端 swagger.max_upload_bytes），拒绝生成')
     return null
   }
@@ -68,11 +81,13 @@ function parseDocument(): Record<string, unknown> | null {
   return doc
 }
 
-// ---- 生成任务 + 轮询 ----
+// ---- 生成任务 + 轮询（复用 polling 治理：setTimeout 防重叠 + 退避 + 后台暂停 + 时长上限） ----
 const genTask = ref<GenerationTask | null>(null)
 let timer: number | undefined
-// why：网络抖动不再一击停表，改为错误计数阈值（401 仍立即停）
-const POLL_ERROR_LIMIT = 5
+let pollingTaskId: number | undefined
+let pollSession = 0
+let sessionStart: number | undefined
+let pausedAt: number | undefined
 let errorStreak = 0
 
 const summary = computed<GenerateSummary>(
@@ -82,71 +97,141 @@ const summary = computed<GenerateSummary>(
 // why：跳过明细是"为什么一条都没生成"的唯一线索，前端必须展示出来
 const skippedDetail = computed<string[]>(() => summary.value.skipped_detail ?? [])
 
-function startPolling(taskId: number): void {
-  stopPolling()
-  errorStreak = 0
-  timer = window.setInterval(async () => {
-    try {
-      const task = await getGeneration(taskId)
-      errorStreak = 0
-      genTask.value = task
-      if (task.status === 'success' || task.status === 'failed') {
-        stopPolling()
-        if (task.status === 'success') {
-          // why 判成品级提示要分三档，而不是只看 draft_created > 0：
-          // ① 超时（timed_out）——预算耗尽时未跑到的接口根本没被处理，报「完成」是误导；
-          // ② 部分失败（partial）——有接口被语义校验拒掉，草稿数照样 > 0，
-          //    只按数量判就会弹绿色成功，用户以为全量交付；
-          // ③ 真·全部成功。
-          // 后端在 result_summary 里已经把这几个结论判好了（partial / timed_out 都是独立键），
-          // 前端不消费就是契约漂移。
-          const s = (task.result_summary as GenerateSummary | null) ?? {}
-          const created = s.draft_created ?? 0
-          if (s.timed_out) {
-            ElMessage.warning(
-              `生成超时中断：已产出 ${created} 条草稿，未跑到的接口需重新生成（可查看下方进度快照）`,
-            )
-            void loadDrafts()
-          } else if (s.partial) {
-            ElMessage.warning(
-              `生成部分完成：新增 ${created} 条草稿，${s.failed_operations ?? 0} 个接口被拒，` +
-                `请查看下方"跳过/被拒明细"`,
-            )
-            void loadDrafts()
-          } else if (created > 0) {
-            // why："0 草稿"不是成功观感：全部被跳过/拒绝时必须给 warning + 指向明细，
-            // 否则用户看到绿色提示以为用例已入库
-            const redacted = s.redacted ?? 0
-            const suffix = redacted > 0 ? `；${redacted} 处内容已脱敏，请核对` : ''
-            ElMessage.success(
-              `用例生成完成：新增 ${created} 条草稿（防幻觉护栏：默认 draft）${suffix}`,
-            )
-            void loadDrafts()
-          } else {
-            ElMessage.warning('生成任务结束但未产生任何草稿用例，请查看下方"跳过/被拒明细"')
-          }
-        }
-      }
-    } catch (error) {
-      // why：此前任何一次网络抖动都会永久停表（任务在跑却看不到结果）；
-      // 现改为错误计数 + 阈值：401/403（拦截器已清 token 并跳转）立即停，网络错误重试到上限
-      const code = (error as { code?: string }).code
-      if (code === 'AUTH_REQUIRED' || code === 'AUTH_INVALID') {
-        stopPolling()
-        return
-      }
-      errorStreak += 1
-      if (errorStreak >= POLL_ERROR_LIMIT) {
-        stopPolling()
-        ElMessage.error(`连续 ${POLL_ERROR_LIMIT} 次获取任务状态失败，已停止轮询（可点「刷新进度」恢复）`)
-      }
-    }
-  }, 2000)
+function clearTimer(): void {
+  if (timer !== undefined) {
+    window.clearTimeout(timer)
+    timer = undefined
+  }
 }
 
 function stopPolling(): void {
-  if (timer) window.clearInterval(timer)
-  timer = undefined
+  clearTimer()
+  pollingTaskId = undefined
+  sessionStart = undefined
+  pausedAt = undefined
+  pollSession += 1
+}
+
+function scheduleNextPoll(taskId: number, session: number): void {
+  if (session !== pollSession || pollingTaskId !== taskId) return
+  if (sessionStart === undefined) sessionStart = Date.now()
+  const decision = shouldKeepPolling({
+    hasActive: true,
+    hidden: document.hidden,
+    elapsedMs: Date.now() - sessionStart,
+    consecutiveErrors: errorStreak,
+    maxMs: POLL_MAX_DURATION_MS,
+    maxErrors: POLL_MAX_CONSECUTIVE_ERRORS,
+  })
+  if (decision.keep) {
+    clearTimer()
+    timer = window.setTimeout(() => {
+      timer = undefined
+      void pollOnce(taskId, session)
+    }, nextDelay(errorStreak))
+    return
+  }
+  if (decision.reason === 'hidden') {
+    clearTimer()
+    if (pausedAt === undefined) pausedAt = Date.now()
+    return
+  }
+  stopPolling()
+  if (decision.reason === 'timeout') {
+    ElMessage.warning(`生成轮询已超过 ${POLL_MAX_DURATION_MS / 60_000} 分钟，请点「刷新进度」继续观察`)
+  } else {
+    ElMessage.error(`连续 ${POLL_MAX_CONSECUTIVE_ERRORS} 次获取任务状态失败，已停止轮询（可点「刷新进度」恢复）`)
+  }
+}
+
+function notifyTerminal(task: GenerationTask): void {
+  const s = (task.result_summary as GenerateSummary | null) ?? {}
+  const created = s.draft_created ?? 0
+  if (task.status === 'failed') {
+    if (s.timed_out) {
+      ElMessage.warning(
+        `生成超时中断：已产出 ${created} 条草稿，未跑到的接口需重新生成（可查看下方进度快照）`,
+      )
+      if (created > 0) void loadDrafts()
+    } else if (created > 0) {
+      ElMessage.warning(`生成失败但已保留 ${created} 条已产出草稿，请查看失败原因并核对草稿箱`)
+      void loadDrafts()
+    } else {
+      ElMessage.error(task.error_msg || '生成任务失败，请查看下方错误详情')
+    }
+    return
+  }
+  if (task.status !== 'success') return
+  if (s.timed_out) {
+    ElMessage.warning(
+      `生成超时中断：已产出 ${created} 条草稿，未跑到的接口需重新生成（可查看下方进度快照）`,
+    )
+    void loadDrafts()
+  } else if (s.partial) {
+    const failedOps = s.failed_operations ?? 0
+    const rejectedCases = s.rejected_cases ?? 0
+    const detailPart =
+      failedOps > 0 ? `${failedOps} 个接口失败` : `${rejectedCases || s.rejected || 0} 条用例被拒`
+    ElMessage.warning(
+      `生成部分完成：新增 ${created} 条草稿，${detailPart}，请查看下方"跳过/被拒明细"`,
+    )
+    void loadDrafts()
+  } else if (created > 0) {
+    const redacted = s.redacted ?? 0
+    const suffix = redacted > 0 ? `；${redacted} 处内容已脱敏，请核对` : ''
+    ElMessage.success(`用例生成完成：新增 ${created} 条草稿（防幻觉护栏：默认 draft）${suffix}`)
+    void loadDrafts()
+  } else {
+    ElMessage.warning('生成任务结束但未产生任何草稿用例，请查看下方"跳过/被拒明细"')
+  }
+}
+
+async function pollOnce(taskId: number, session: number): Promise<void> {
+  if (session !== pollSession || pollingTaskId !== taskId) return
+  try {
+    const task = await getGeneration(taskId)
+    if (session !== pollSession || pollingTaskId !== taskId) return
+    errorStreak = 0
+    genTask.value = task
+    if (task.status === 'success' || task.status === 'failed') {
+      stopPolling()
+      notifyTerminal(task)
+      return
+    }
+    scheduleNextPoll(taskId, session)
+  } catch (error) {
+    if (session !== pollSession || pollingTaskId !== taskId) return
+    const code = (error as { code?: string }).code
+    if (code === 'AUTH_REQUIRED' || code === 'AUTH_INVALID') {
+      stopPolling()
+      return
+    }
+    errorStreak += 1
+    scheduleNextPoll(taskId, session)
+  }
+}
+
+function startPolling(taskId: number): void {
+  stopPolling()
+  pollingTaskId = taskId
+  sessionStart = Date.now()
+  pausedAt = undefined
+  errorStreak = 0
+  scheduleNextPoll(taskId, pollSession)
+}
+
+function onVisibilityChange(): void {
+  if (pollingTaskId === undefined) return
+  if (document.hidden) {
+    clearTimer()
+    if (pausedAt === undefined) pausedAt = Date.now()
+    return
+  }
+  if (pausedAt !== undefined && sessionStart !== undefined) {
+    sessionStart += Date.now() - pausedAt
+  }
+  pausedAt = undefined
+  void pollOnce(pollingTaskId, pollSession)
 }
 
 function resetGeneration(): void {
@@ -174,8 +259,13 @@ async function submitGenerate(): Promise<void> {
       force_full: forceFull.value,
     })
     genTask.value = task
-    ElMessage.success(`生成任务已创建（#${task.id}）`)
-    startPolling(task.id)
+    if (task.status === 'success' || task.status === 'failed') {
+      stopPolling()
+      notifyTerminal(task)
+    } else {
+      ElMessage.success(`生成任务已创建（#${task.id}）`)
+      startPolling(task.id)
+    }
   } catch {
     // why：拦截器已提示（如无未覆盖用例 422 / 畸形文档）
   } finally {
@@ -215,8 +305,17 @@ async function onConfirmDraft(row: TestCase): Promise<void> {
   }
 }
 
-onMounted(() => void loadDrafts())
-onBeforeUnmount(stopPolling)
+onMounted(() => {
+  const prefill =
+    typeof route.query.operation_ids === 'string' ? route.query.operation_ids.trim() : ''
+  if (prefill) operationIdsText.value = prefill
+  document.addEventListener('visibilitychange', onVisibilityChange)
+  void loadDrafts()
+})
+onBeforeUnmount(() => {
+  document.removeEventListener('visibilitychange', onVisibilityChange)
+  stopPolling()
+})
 </script>
 
 <template>
@@ -296,7 +395,7 @@ onBeforeUnmount(stopPolling)
             </div>
           </div>
 
-          <template v-if="genTask.status === 'success'">
+          <template v-if="genTask.status === 'success' || (genTask.status === 'failed' && summary.timed_out)">
             <div class="gen-result">
               <div class="gen-result__item">
                 <span class="num">{{ summary.draft_created ?? 0 }}</span>
@@ -304,7 +403,7 @@ onBeforeUnmount(stopPolling)
               </div>
               <div class="gen-result__item">
                 <span class="num">{{ summary.generated ?? 0 }}</span>
-                <span>生成总数</span>
+                <span>成功接口</span>
               </div>
               <div class="gen-result__item">
                 <span class="num is-rejected">{{ summary.rejected ?? 0 }}</span>
@@ -323,12 +422,16 @@ onBeforeUnmount(stopPolling)
               <p class="gen-rejected__title">
                 被拒详情（语义校验 / schema 校验失败 / LLM 失败 / 敏感扫描拦截）
               </p>
-              <div v-for="item in summary.rejected_detail" :key="item.operation_id" class="gen-rejected__item">
+              <div
+                v-for="(item, index) in summary.rejected_detail"
+                :key="`${item.operation_id}-${index}`"
+                class="gen-rejected__item"
+              >
                 <span class="mono">{{ item.operation_id }}</span>
                 <span>{{ item.reason }}</span>
               </div>
               <!-- why：语义违规逐条列出（rule + detail），否则用户只知道"被拒"不知道"错在哪" -->
-              <template v-for="item in summary.rejected_detail" :key="`v-${item.operation_id}`">
+              <template v-for="(item, index) in summary.rejected_detail" :key="`v-${item.operation_id}-${index}`">
                 <div v-for="(v, i) in item.violations ?? []" :key="i" class="gen-rejected__violation">
                   <span class="gen-rejected__rule" :class="`is-${v.level}`">{{ v.rule }}</span>
                   <span>{{ v.detail }}</span>

@@ -1,10 +1,11 @@
 <!-- 本项目编码格式：UTF-8（无 BOM）。 -->
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { VideoPlay, Refresh } from '@element-plus/icons-vue'
-import { apiGet } from '@/api'
-import { cancelTask, createTask, getTaskResults, listTasks, retryTask } from '@/api/tasks'
+import { apiGet, http } from '@/api'
+import { cancelTask, createTask, getTaskResults, listTasks, rerunTask, retryTask } from '@/api/tasks'
 import { listCases } from '@/api/cases'
 import StatusTag from '@/components/common/StatusTag.vue'
 import { formatDateTime, truncate } from '@/utils/format'
@@ -18,7 +19,10 @@ import {
 } from '@/utils/polling'
 import type { ListTasksParams, Task, TaskResultItem, TaskResults, TaskStatus, TestCase } from '@/types'
 
+const route = useRoute()
+
 // ---- 查询过滤 ----
+const highlightedTaskId = ref<number | null>(null)
 const filter = reactive<{ page: number; page_size: number; status: '' | TaskStatus }>({
   page: 1,
   page_size: 20,
@@ -45,6 +49,10 @@ let pausedAt: number | undefined
 let consecutiveErrors = 0
 /** 已被超时/退避护栏终止：等用户手动刷新再开新会话，避免切回页面就无限续命 */
 let autoStopped = false
+/** 组件已卸载：禁止在途异步请求完成时再写状态或续订定时器 */
+let unmounted = false
+let loadSeq = 0
+let resultsSeq = 0
 /** 列表上方提示条文案，'' 表示不显示 */
 const pollHint = ref('')
 
@@ -98,12 +106,8 @@ function updateHint(reason: PollDecisionReason, delayMs: number): void {
   else pollHint.value = `自动刷新已停止：${stopMessage(reason)}`
 }
 
-function syncPolling(options: { manual?: boolean } = {}): void {
-  // why：手动刷新视为用户主动开一轮新会话——清零失败计数与终止标志，给后端一次干净的尝试
-  if (options.manual) {
-    autoStopped = false
-    consecutiveErrors = 0
-  }
+function syncPolling(): void {
+  if (unmounted) return
   if (!hasActiveTasks(rows.value)) {
     stopPolling()
     updateHint('inactive', 0)
@@ -137,22 +141,51 @@ function syncPolling(options: { manual?: boolean } = {}): void {
   ElMessage.warning(stopMessage(decision.reason))
 }
 
-/** manual：用户触发（搜索/分页/刷新/操作后）——允许重开被护栏停掉的会话并清零退避计数 */
+/** manual：用户触发（搜索/分页/刷新/操作后）——在请求发出前重置会话，避免失败后被 finally 清零错误计数 */
 async function loadTasks(options: { manual?: boolean } = {}): Promise<void> {
+  if (unmounted) return
+  const seq = ++loadSeq
+  if (options.manual) {
+    autoStopped = false
+    consecutiveErrors = 0
+  }
   loading.value = true
   try {
     const params: ListTasksParams = { page: filter.page, page_size: filter.page_size }
     if (filter.status) params.status = filter.status
     const page = await listTasks(params)
+    if (unmounted || seq !== loadSeq) return
     rows.value = page.items
     total.value = page.total
     consecutiveErrors = 0 // 成功即复位退避间隔
-  } catch {
+    if (drawerVisible.value && drawerTask.value) {
+      const currentId = drawerTask.value.id
+      const prevStatus = drawerTask.value.status
+      const matched = page.items.find((item) => item.id === currentId)
+      if (matched) {
+        drawerTask.value = matched
+        if (matched.status !== prevStatus || matched.status === 'pending' || matched.status === 'running') {
+          void loadResults(currentId)
+        }
+      } else if (prevStatus === 'pending' || prevStatus === 'running') {
+        void loadResults(currentId)
+      }
+    }
+  } catch (error) {
+    if (unmounted || seq !== loadSeq) return
+    const code = (error as { code?: string }).code
+    if (code === 'AUTH_REQUIRED' || code === 'AUTH_INVALID') {
+      stopPolling()
+      autoStopped = true
+      return
+    }
     // why：拦截器已提示；此处只累计失败次数，供退避与止损判断
     consecutiveErrors += 1
   } finally {
-    loading.value = false
-    syncPolling(options)
+    if (!unmounted && seq === loadSeq) {
+      loading.value = false
+      syncPolling()
+    }
   }
 }
 
@@ -186,6 +219,7 @@ const createVisible = ref(false)
 const activeCases = ref<TestCase[]>([])
 const selectedCaseIds = ref<number[]>([])
 const timeoutSeconds = ref(300)
+const forceRun = ref(false)
 const submitting = ref(false)
 
 async function openCreate(): Promise<void> {
@@ -205,6 +239,7 @@ async function openCreate(): Promise<void> {
   }
   selectedCaseIds.value = []
   timeoutSeconds.value = 300
+  forceRun.value = false
   createVisible.value = true
 }
 
@@ -222,6 +257,7 @@ async function submitCreate(): Promise<void> {
     const task = await createTask({
       case_ids: selectedCaseIds.value,
       timeout_seconds: timeoutSeconds.value,
+      force: forceRun.value,
     })
     ElMessage.success(`任务已创建（#${task.id}），Lookup-Create 幂等：同输入返回同一任务`)
     createVisible.value = false
@@ -244,20 +280,24 @@ const drawerLoading = ref(false)
 
 async function openDrawer(task: Task): Promise<void> {
   drawerTask.value = task
+  drawerResults.value = []
+  activeTraceCaseId.value = null
   drawerVisible.value = true
   await loadResults(task.id)
 }
 
 async function loadResults(taskId: number): Promise<void> {
+  const seq = ++resultsSeq
   drawerLoading.value = true
   try {
     const data: TaskResults = await getTaskResults(taskId)
+    if (unmounted || seq !== resultsSeq) return
     drawerTask.value = data.task
     drawerResults.value = data.results
   } catch {
-    drawerResults.value = []
+    if (!unmounted && seq === resultsSeq) drawerResults.value = []
   } finally {
-    drawerLoading.value = false
+    if (!unmounted && seq === resultsSeq) drawerLoading.value = false
   }
 }
 
@@ -269,24 +309,92 @@ function resultTagStatus(status: string): string {
   return status
 }
 
+// ---- 报告预览弹窗（sandbox iframe 隔离，不共享主站 localStorage） ----
+const reportVisible = ref(false)
+const reportHtml = ref('')
+const reportTitle = ref('执行报告')
+const reportTaskId = ref<number | null>(null)
+const activeTraceCaseId = ref<number | null>(null)
+
+function resolveReportUrl(reportLink: string): string | null {
+  const apiBase = (http.defaults.baseURL || '/api/v1').replace(/\/+$/, '')
+  if (/^https?:\/\//i.test(reportLink)) {
+    try {
+      const target = new URL(reportLink)
+      const allowedOrigins = new Set<string>([window.location.origin])
+      if (/^https?:\/\//i.test(apiBase)) {
+        allowedOrigins.add(new URL(apiBase).origin)
+      }
+      if (!allowedOrigins.has(target.origin)) {
+        return null
+      }
+      return target.toString()
+    } catch {
+      return null
+    }
+  }
+  if (reportLink.startsWith('/api/v1/')) {
+    return `${apiBase}${reportLink.slice('/api/v1'.length)}`
+  }
+  if (/^https?:\/\//i.test(apiBase)) {
+    return `${new URL(apiBase).origin}${reportLink}`
+  }
+  return reportLink
+}
+
 function viewReport(task: Task): void {
   if (!task.report_link) {
-    ElMessage.info('报告尚未生成（任务未成功或报告生成失败）')
+    ElMessage.info('报告尚未生成（任务未结束或报告写盘失败）')
     return
   }
-  // why：报告改走带鉴权端点（后端已摘掉无鉴权 /static），window.open 无法带 Authorization 头，
-  // 故用 axios 取回 HTML 再以 blob 打开；baseURL 置空因为 report_link 已是完整绝对路径
+  const targetUrl = resolveReportUrl(task.report_link)
+  if (!targetUrl) {
+    ElMessage.error('拒绝加载非同源报告链接，防止令牌外泄')
+    return
+  }
   void (async () => {
     try {
-      const html = await apiGet<string>(task.report_link as string, { baseURL: '' })
-      const url = URL.createObjectURL(new Blob([html], { type: 'text/html' }))
-      window.open(url, '_blank', 'noopener')
-      // 交给浏览器加载后再释放，避免刚打开就失效
-      window.setTimeout(() => URL.revokeObjectURL(url), 60_000)
+      const html = await apiGet<string>(targetUrl, { baseURL: '' })
+      reportTaskId.value = task.id
+      reportTitle.value = `任务 #${task.id} 执行报告`
+      reportHtml.value = html
+      reportVisible.value = true
     } catch {
       // why：拦截器已提示（401 会清 token 跳转；404 说明报告未生成）
     }
   })()
+}
+
+function reportFormatUrl(taskId: number, format: 'json' | 'junit'): string {
+  const apiBase = (http.defaults.baseURL || '/api/v1').replace(/\/+$/, '')
+  return `${apiBase}/tasks/${taskId}/report?format=${format}`
+}
+
+async function downloadReport(taskId: number, format: 'json' | 'junit'): Promise<void> {
+  try {
+    const raw = await apiGet<unknown>(reportFormatUrl(taskId, format), {
+      baseURL: '',
+      responseType: 'text',
+    })
+    const text = typeof raw === 'string' ? raw : JSON.stringify(raw, null, 2)
+    const mime = format === 'json' ? 'application/json;charset=utf-8' : 'application/xml;charset=utf-8'
+    const ext = format === 'json' ? 'json' : 'xml'
+    const blob = new Blob([text], { type: mime })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = `task-${taskId}-report.${ext}`
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+    URL.revokeObjectURL(url)
+  } catch {
+    // why：拦截器已统一提示 401/404/422
+  }
+}
+
+function toggleTrace(caseId: number): void {
+  activeTraceCaseId.value = activeTraceCaseId.value === caseId ? null : caseId
 }
 
 async function onCancel(row: Task): Promise<void> {
@@ -323,7 +431,17 @@ async function onRetry(row: Task): Promise<void> {
   }
 }
 
-// why：后台标签页照拉列表纯属浪费请求——隐藏即暂停，回前台立即补一次最新状态再按需续期
+async function onRerun(row: Task): Promise<void> {
+  try {
+    const fresh = await rerunTask(row.id)
+    ElMessage.success(`已发起重跑（新任务 #${fresh.id}）`)
+    await loadTasks({ manual: true })
+  } catch {
+    // why：拦截器已提示
+  }
+}
+
+// why：后台标签页照拉列表纯属浪费请求——隐藏即暂停，回前台仅在活跃轮询且未被护栏终止时补拉一次
 function onVisibilityChange(): void {
   if (document.hidden) {
     if (sessionStart === undefined) return // 本来就没在轮询，无需改提示
@@ -331,16 +449,40 @@ function onVisibilityChange(): void {
     updateHint('hidden', 0)
     return
   }
+  if (sessionStart === undefined || autoStopped) return
   resumePolling()
   void loadTasks()
 }
 
+function taskRowClassName({ row }: { row: Task }): string {
+  return highlightedTaskId.value !== null && row.id === highlightedTaskId.value
+    ? 'is-highlighted-row'
+    : ''
+}
+
+function inspectHighlighted(): void {
+  if (highlightedTaskId.value === null) return
+  const found = rows.value.find((t) => t.id === highlightedTaskId.value)
+  if (found) {
+    void openDrawer(found)
+    return
+  }
+  drawerTask.value = null
+  drawerVisible.value = true
+  void loadResults(highlightedTaskId.value)
+}
+
 onMounted(() => {
+  const rawId = typeof route.query.highlight === 'string' ? Number(route.query.highlight) : NaN
+  if (Number.isInteger(rawId) && rawId > 0) {
+    highlightedTaskId.value = rawId
+  }
   document.addEventListener('visibilitychange', onVisibilityChange)
   void loadTasks({ manual: true })
 })
 
 onBeforeUnmount(() => {
+  unmounted = true
   document.removeEventListener('visibilitychange', onVisibilityChange)
   stopPolling()
 })
@@ -364,10 +506,15 @@ onBeforeUnmount(() => {
       <span v-if="pollHint" class="filters__hint">
         <span class="filters__pulse" /> {{ pollHint }}
       </span>
+      <span v-if="highlightedTaskId !== null" class="filters__highlight">
+        <span>定位任务 #{{ highlightedTaskId }}</span>
+        <el-button link type="primary" size="small" @click="inspectHighlighted">查看结果</el-button>
+        <el-button link size="small" @click="highlightedTaskId = null">关闭</el-button>
+      </span>
     </section>
 
     <section class="panel">
-      <el-table v-loading="loading" :data="rows" stripe>
+      <el-table v-loading="loading" :data="rows" stripe :row-class-name="taskRowClassName">
         <el-table-column label="ID" width="70">
           <template #default="{ row }">
             <span class="mono num">#{{ row.id }}</span>
@@ -406,7 +553,7 @@ onBeforeUnmount(() => {
             <span class="mono num">{{ formatDateTime(row.finished_at) }}</span>
           </template>
         </el-table-column>
-        <el-table-column label="操作" width="210" fixed="right">
+        <el-table-column label="操作" width="240" fixed="right">
           <template #default="{ row }">
             <el-button link type="primary" @click="openDrawer(row)">结果</el-button>
             <el-button
@@ -429,6 +576,9 @@ onBeforeUnmount(() => {
             </el-button>
             <el-button v-if="row.status === 'failed'" link type="success" @click="onRetry(row)">
               重试
+            </el-button>
+            <el-button v-if="row.status === 'success'" link type="primary" @click="onRerun(row)">
+              重跑
             </el-button>
           </template>
         </el-table-column>
@@ -468,6 +618,9 @@ onBeforeUnmount(() => {
         <el-form-item label="超时(秒)">
           <el-input-number v-model="timeoutSeconds" :min="1" :max="3600" :step="30" />
         </el-form-item>
+        <el-form-item label="重跑选项">
+          <el-checkbox v-model="forceRun">强制重新执行（跳过历史成功结果复用）</el-checkbox>
+        </el-form-item>
       </el-form>
       <template #footer>
         <el-button @click="createVisible = false">取消</el-button>
@@ -497,10 +650,20 @@ onBeforeUnmount(() => {
           </div>
           <div class="result-meta__row">
             <span class="result-meta__label">报告</span>
-            <el-button v-if="drawerTask.report_link" link type="primary" @click="viewReport(drawerTask)">
-              打开 HTML 报告
-            </el-button>
-            <span v-else class="cell-muted">—</span>
+            <div class="result-meta__actions">
+              <el-button v-if="drawerTask.report_link" link type="primary" @click="viewReport(drawerTask)">
+                打开 HTML 报告
+              </el-button>
+              <template v-if="drawerTask.status === 'success' || drawerTask.status === 'failed'">
+                <el-button link type="primary" @click="downloadReport(drawerTask.id, 'json')">
+                  下载 JSON
+                </el-button>
+                <el-button link type="primary" @click="downloadReport(drawerTask.id, 'junit')">
+                  下载 JUnit XML
+                </el-button>
+              </template>
+              <span v-else-if="!drawerTask.report_link" class="cell-muted">—</span>
+            </div>
           </div>
         </div>
 
@@ -523,28 +686,90 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
+        <div v-if="drawerTask?.result_summary?.trace_truncated" class="trace-trunc-banner">
+          部分步骤快照因体积限制已裁剪，完整明细请下载报告
+        </div>
+
         <el-table :data="drawerResults" size="small">
-          <el-table-column label="用例 ID" width="90">
+          <el-table-column label="用例 ID" width="78">
             <template #default="{ row }">
               <span class="mono num">#{{ row.case_id }}</span>
             </template>
           </el-table-column>
-          <el-table-column label="状态" width="90">
+          <el-table-column label="状态" width="84">
             <template #default="{ row }">
               <StatusTag :status="resultTagStatus(row.status)" />
             </template>
           </el-table-column>
-          <el-table-column label="失败信息" min-width="150">
+          <el-table-column label="用例耗时" width="84" align="center">
             <template #default="{ row }">
-              <span class="cell-error" :title="row.failure_msg || ''">{{ row.failure_msg || '—' }}</span>
+              <span class="mono num">{{ row.duration_ms != null ? `${row.duration_ms}ms` : '—' }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="失败信息与快照" min-width="170">
+            <template #default="{ row }">
+              <div class="cell-error" :title="row.failure_msg || ''">{{ row.failure_msg || '—' }}</div>
+              <div v-for="(warn, wi) in row.warnings || []" :key="wi" class="cell-warn">
+                ⚠ {{ warn }}
+              </div>
+              <el-button
+                v-if="row.trace?.length"
+                link
+                type="primary"
+                size="small"
+                @click="toggleTrace(row.case_id)"
+              >
+                {{ activeTraceCaseId === row.case_id ? '收起请求快照' : `查看请求快照 (${row.trace.length})` }}
+              </el-button>
             </template>
           </el-table-column>
         </el-table>
+
+        <div
+          v-for="row in drawerResults.filter((r) => r.case_id === activeTraceCaseId && r.trace?.length)"
+          :key="`trace-${row.case_id}`"
+          class="trace-panel"
+        >
+          <div class="trace-panel__head">用例 #{{ row.case_id }} 请求/响应脱敏快照</div>
+          <div v-for="(ex, idx) in row.trace" :key="idx" class="trace-card">
+            <div class="trace-card__top mono">
+              <span>
+                <span v-if="ex.step_role || ex.step_name || ex.step_index != null" class="step-badge">
+                  [{{ (ex.step_role || 'step').toUpperCase() }}] 步骤 #{{ (ex.step_index ?? idx) + 1 }} · {{ ex.step_name || '' }}
+                </span>
+                #{{ idx + 1 }} {{ ex.method }} {{ ex.url }}
+              </span>
+              <span>
+                状态: {{ ex.status_code ?? 'ERR' }} | 请求耗时:
+                {{ ex.elapsed_ms != null ? `${ex.elapsed_ms}ms` : '—' }}
+              </span>
+            </div>
+            <div v-if="ex.error" class="cell-error">异常: {{ ex.error }}</div>
+            <div class="trace-card__label">请求头</div>
+            <pre class="trace-card__pre mono">{{ JSON.stringify(ex.request_headers, null, 2) }}</pre>
+            <div class="trace-card__label">请求体</div>
+            <pre class="trace-card__pre mono">{{ ex.request_body || '—' }}</pre>
+            <div class="trace-card__label">响应头</div>
+            <pre class="trace-card__pre mono">{{ JSON.stringify(ex.response_headers, null, 2) }}</pre>
+            <div class="trace-card__label">响应体</div>
+            <pre class="trace-card__pre mono">{{ ex.response_body || '—' }}</pre>
+          </div>
+        </div>
         <div v-if="!drawerLoading && drawerResults.length === 0" class="result-empty">
           暂无逐用例结果{{ drawerTask.status === 'running' ? '（执行中）' : '' }}
         </div>
       </div>
     </el-drawer>
+
+    <!-- HTML 报告预览（sandbox 隔离脚本权限，防读取同源存储） -->
+    <el-dialog v-model="reportVisible" :title="reportTitle" width="760px" destroy-on-close>
+      <iframe :srcdoc="reportHtml" sandbox="" class="report-frame" title="执行报告" />
+      <template #footer v-if="reportTaskId !== null">
+        <el-button @click="downloadReport(reportTaskId, 'json')">下载 JSON</el-button>
+        <el-button @click="downloadReport(reportTaskId, 'junit')">下载 JUnit XML</el-button>
+        <el-button type="primary" @click="reportVisible = false">关闭</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -674,5 +899,107 @@ onBeforeUnmount(() => {
   text-align: center;
   font-size: 13px;
   color: var(--tp-ink-400);
+}
+
+.report-frame {
+  width: 100%;
+  height: 480px;
+  border: 1px solid var(--tp-line);
+  border-radius: 6px;
+  background: #fff;
+}
+
+.filters__highlight {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  padding: 2px 10px;
+  border-radius: 6px;
+  background: var(--tp-pending-soft);
+  border: 1px solid var(--tp-line);
+  font-size: 12.5px;
+}
+
+:deep(.is-highlighted-row td) {
+  background-color: var(--tp-pending-soft) !important;
+}
+
+.result-meta__actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.trace-panel {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--tp-line);
+  border-radius: 8px;
+  background: var(--tp-pending-soft);
+}
+
+.trace-panel__head {
+  font-size: 13px;
+  font-weight: 600;
+  margin-bottom: 8px;
+}
+
+.trace-card {
+  padding-top: 8px;
+  border-top: 1px dashed var(--tp-line);
+  margin-top: 8px;
+}
+
+.trace-card__top {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  margin-bottom: 4px;
+}
+
+.trace-card__label {
+  font-size: 11.5px;
+  color: var(--tp-ink-500);
+  margin-top: 4px;
+}
+
+.trace-card__pre {
+  margin: 2px 0;
+  padding: 6px;
+  background: #fff;
+  border: 1px solid var(--tp-line);
+  border-radius: 4px;
+  font-size: 11.5px;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.cell-warn {
+  color: var(--tp-warn, #b45309);
+  font-size: 11.5px;
+  margin-top: 2px;
+}
+
+.trace-trunc-banner {
+  padding: 6px 8px;
+  border-radius: 4px;
+  margin-bottom: 8px;
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+  color: #92400e;
+  font-size: 12px;
+}
+
+.step-badge {
+  display: inline-block;
+  padding: 1px 6px;
+  margin-right: 4px;
+  border-radius: 4px;
+  background: #eef2ff;
+  color: #3730a3;
+  font-weight: 600;
 }
 </style>

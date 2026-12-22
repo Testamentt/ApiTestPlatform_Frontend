@@ -7,15 +7,28 @@ import type { Page, TestCase } from '@/types'
 // why：扣分原因是「分数可追问」的唯一出口——后端有专门的评分单测，前端这里必须证明
 // 它真的被渲染出来了，否则 tooltip 写错、绑错字段、被 v-if 判空都无人发现。
 const mocks = vi.hoisted(() => ({
+  routeQuery: {} as Record<string, string>,
+  push: vi.fn(),
   listCases: vi.fn(),
   confirmCase: vi.fn(),
   createCase: vi.fn(),
   updateCase: vi.fn(),
   deleteCase: vi.fn(),
+  archiveCase: vi.fn(),
+  batchConfirmCases: vi.fn(),
+  batchArchiveCases: vi.fn(),
+  batchDeleteCases: vi.fn(),
+  createTask: vi.fn(),
   success: vi.fn(),
   error: vi.fn(),
   warning: vi.fn(),
   prompt: vi.fn(),
+  confirm: vi.fn(),
+}))
+
+vi.mock('vue-router', () => ({
+  useRoute: () => ({ query: mocks.routeQuery }),
+  useRouter: () => ({ push: mocks.push }),
 }))
 
 vi.mock('element-plus', () => ({
@@ -25,7 +38,7 @@ vi.mock('element-plus', () => ({
     warning: mocks.warning,
     info: vi.fn(),
   },
-  ElMessageBox: { prompt: mocks.prompt, confirm: vi.fn() },
+  ElMessageBox: { prompt: mocks.prompt, confirm: mocks.confirm },
 }))
 
 vi.mock('@/api/cases', () => ({
@@ -34,6 +47,14 @@ vi.mock('@/api/cases', () => ({
   createCase: mocks.createCase,
   updateCase: mocks.updateCase,
   deleteCase: mocks.deleteCase,
+  archiveCase: mocks.archiveCase,
+  batchConfirmCases: mocks.batchConfirmCases,
+  batchArchiveCases: mocks.batchArchiveCases,
+  batchDeleteCases: mocks.batchDeleteCases,
+}))
+
+vi.mock('@/api/tasks', () => ({
+  createTask: mocks.createTask,
 }))
 
 function makeCase(over: Partial<TestCase> = {}): TestCase {
@@ -73,6 +94,7 @@ function pageOf(items: TestCase[]): Page<TestCase> {
  */
 const TableStub = defineComponent({
   props: { data: { type: Array, default: () => [] } },
+  emits: ['selection-change'],
   setup(props, { slots }) {
     return () => {
       const row = (props.data as TestCase[])[0]
@@ -233,6 +255,8 @@ function mountView(): ReturnType<typeof mount> {
         'el-dialog': DialogStub,
         'el-form': FormStub,
         'el-form-item': FormItemStub,
+        AssertionEditor: true,
+        StepEditor: true,
         StatusTag: true,
       },
       directives: { loading: { mounted: () => undefined } },
@@ -242,7 +266,10 @@ function mountView(): ReturnType<typeof mount> {
 
 describe('用例列表：信任度扣分原因', () => {
   beforeEach(() => {
-    Object.values(mocks).forEach((fn) => fn.mockReset())
+    mocks.routeQuery = {}
+    Object.values(mocks).forEach((fn) => {
+      if (typeof fn === 'function' && 'mockReset' in fn) fn.mockReset()
+    })
   })
 
   it('有 quality_flags 时渲染 tooltip，文案含扣分原因与分值', async () => {
@@ -321,7 +348,10 @@ function selectedCaseType(view: ReturnType<typeof mount>): string {
 
 describe('用例前置条件 case_type', () => {
   beforeEach(() => {
-    Object.values(mocks).forEach((fn) => fn.mockReset())
+    mocks.routeQuery = {}
+    Object.values(mocks).forEach((fn) => {
+      if (typeof fn === 'function' && 'mockReset' in fn) fn.mockReset()
+    })
     mocks.listCases.mockResolvedValue(pageOf([makeCase()]))
     mocks.createCase.mockResolvedValue(makeCase())
     mocks.updateCase.mockResolvedValue(makeCase())
@@ -433,5 +463,119 @@ describe('用例前置条件 case_type', () => {
 
     // why：不传 headers 才是「不改」，否则只读展示会变成一次覆盖写
     expect(mocks.updateCase.mock.calls[0][1]).not.toHaveProperty('headers')
+  })
+
+  it('active 用例编辑保存后若后端未降级，不得误报降级警告', async () => {
+    mocks.listCases.mockResolvedValue(pageOf([makeCase({ status: 'active' })]))
+    mocks.updateCase.mockResolvedValue(makeCase({ status: 'active' }))
+
+    const view = mountView()
+    await flushPromises()
+
+    await buttonByText(view, '编辑').trigger('click')
+    await flushPromises()
+    await buttonByText(view, '保存').trigger('click')
+    await flushPromises()
+
+    expect(mocks.warning).not.toHaveBeenCalled()
+    expect(mocks.success).toHaveBeenCalledWith('用例已更新')
+  })
+})
+
+describe('用例管理：路由过滤、单条归档与批量治理', () => {
+  beforeEach(() => {
+    mocks.routeQuery = {}
+    Object.values(mocks).forEach((fn) => {
+      if (typeof fn === 'function' && 'mockReset' in fn) fn.mockReset()
+    })
+    mocks.confirm.mockResolvedValue('confirm')
+    mocks.prompt.mockResolvedValue({ value: 'alice' })
+  })
+
+  it('挂载时读取 route.query.operation_id 发起初始过滤，且支持单条归档', async () => {
+    mocks.routeQuery = { operation_id: 'listTickets', status: 'draft' }
+    mocks.listCases.mockResolvedValue(pageOf([makeCase({ id: 3, status: 'draft' })]))
+    mocks.archiveCase.mockResolvedValue({ case_id: 3, status: 'archived' })
+
+    const view = mountView()
+    await flushPromises()
+    expect(mocks.listCases).toHaveBeenCalledWith(
+      expect.objectContaining({ operation_id: 'listTickets', status: 'draft' }),
+    )
+
+    await buttonByText(view, '归档').trigger('click')
+    await flushPromises()
+    expect(mocks.archiveCase).toHaveBeenCalledWith(3)
+  })
+
+  it('批量激活部分失败时弹出明细；选中 active 用例可直接发起执行任务并跳转', async () => {
+    const c1 = makeCase({ id: 1, status: 'draft' })
+    const c2 = makeCase({ id: 2, status: 'active' })
+    mocks.listCases.mockResolvedValue(pageOf([c1, c2]))
+    mocks.batchConfirmCases.mockResolvedValue({
+      succeeded_ids: [1],
+      failed: [{ case_id: 2, code: 'INVALID_CONFIRM', detail: '已激活或受限' }],
+    })
+    mocks.batchArchiveCases.mockResolvedValue({ succeeded_ids: [1, 2], failed: [] })
+    mocks.batchDeleteCases.mockResolvedValue({ succeeded_ids: [1], failed: [] })
+    mocks.createTask.mockResolvedValue({ id: 99, status: 'pending' })
+
+    const view = mountView()
+    await flushPromises()
+
+    view.findComponent(TableStub).vm.$emit('selection-change', [c1, c2])
+    await flushPromises()
+    expect(view.find('.batch-bar').text()).toContain('已选 2 条用例')
+
+    await buttonByText(view, '批量激活').trigger('click')
+    await flushPromises()
+    expect(mocks.batchConfirmCases).toHaveBeenCalledWith([1, 2], 'alice')
+    expect(mocks.warning).toHaveBeenCalled()
+
+    await buttonByText(view, '批量归档').trigger('click')
+    await flushPromises()
+    expect(mocks.batchArchiveCases).toHaveBeenCalledWith([1, 2])
+
+    await buttonByText(view, '批量删除').trigger('click')
+    await flushPromises()
+    expect(mocks.batchDeleteCases).toHaveBeenCalledWith([1, 2])
+
+    await buttonByText(view, '发起执行任务').trigger('click')
+    await flushPromises()
+    expect(mocks.createTask).toHaveBeenCalledWith({ case_ids: [2] })
+    expect(mocks.push).toHaveBeenCalledWith({ path: '/tasks', query: { highlight: '99' } })
+  })
+
+  it('列表展示多步徽标；切回单步前二次确认并拦截残留 {{var}} 模板', async () => {
+    const multiCase = makeCase({
+      id: 7,
+      name: '多步场景用例',
+      steps: [
+        {
+          name: '主步',
+          role: 'main',
+          method: 'POST',
+          path: '/orders/{{oid}}',
+          operation_id: 'createOrder',
+          expected_status: 201,
+          case_type: 'positive',
+        },
+      ],
+    })
+    mocks.listCases.mockResolvedValue(pageOf([multiCase]))
+    const view = mountView()
+    await flushPromises()
+
+    expect(view.text()).toContain('多步 · 1步')
+    await buttonByText(view, '编辑').trigger('click')
+    await flushPromises()
+
+    await buttonByText(view, '单步用例').trigger('click')
+    await flushPromises()
+    expect(mocks.confirm).toHaveBeenCalled()
+
+    await buttonByText(view, '保存').trigger('click')
+    await flushPromises()
+    expect(mocks.error).toHaveBeenCalledWith('切回单步前请先清理路径、参数、请求体或断言中的 {{var}} 模板')
   })
 })

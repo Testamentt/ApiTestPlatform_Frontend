@@ -1,20 +1,21 @@
 <!-- 本项目编码格式：UTF-8（无 BOM）。 -->
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { getHealth } from '@/api'
 import { listCases } from '@/api/cases'
 import { listTasks } from '@/api/tasks'
+import { useHealthStore } from '@/stores/health'
 import { useUserStore } from '@/stores/user'
 import StatusTag from '@/components/common/StatusTag.vue'
 import { formatTime, truncate } from '@/utils/format'
-import type { HealthRead, Task, TaskStatus } from '@/types'
+import type { Task, TaskStatus } from '@/types'
 
 const route = useRoute()
 const userStore = useUserStore()
+const healthStore = useHealthStore()
 
-const needToken = computed(() => route.query.needToken === '1')
+const needToken = computed(() => route.query.needToken === '1' && !userStore.hasToken)
 
 // ---- 统计 ----
 const draftCount = ref(0)
@@ -23,9 +24,8 @@ const totalCount = ref(0)
 const successCount = ref(0)
 const recentTasks = ref<Task[]>([])
 const taskDist = ref<Record<TaskStatus, number>>({ pending: 0, running: 0, success: 0, failed: 0 })
-const health = ref<HealthRead | null>(null)
+const health = computed(() => healthStore.health)
 const loading = ref(false)
-let healthTimer: number | undefined
 
 const stages = computed(() => [
   { key: 'draft', label: '生成', sub: '草稿用例', count: draftCount.value, color: 'gray' },
@@ -83,14 +83,6 @@ async function loadStats(): Promise<void> {
   }
 }
 
-async function refreshHealth(): Promise<void> {
-  try {
-    health.value = await getHealth()
-  } catch {
-    health.value = null
-  }
-}
-
 // 令牌变化时联动：刚配置令牌自动刷新统计；清除令牌则清空统计回到空态
 watch(
   () => userStore.token,
@@ -123,12 +115,8 @@ function submitToken(): void {
 }
 
 onMounted(() => {
-  void refreshHealth()
-  healthTimer = window.setInterval(() => void refreshHealth(), 30_000)
+  if (!healthStore.health) void healthStore.refresh()
   if (userStore.token) void loadStats()
-})
-onBeforeUnmount(() => {
-  if (healthTimer) window.clearInterval(healthTimer)
 })
 </script>
 
@@ -261,14 +249,14 @@ onBeforeUnmount(() => {
           <section class="panel">
             <div class="panel__head">
               <h3 class="panel__title">后端健康</h3>
-              <span class="health-pill" :class="health ? health.status : 'is-down'">
+              <span class="health-pill" :class="health?.status === 'ok' ? 'is-ok' : 'is-down'">
                 {{ health ? (health.status === 'ok' ? '正常' : '降级') : '离线' }}
               </span>
             </div>
             <div class="health-rows">
               <div class="health-row">
                 <span class="health-row__name">API</span>
-                <span class="health-row__dot" :class="health ? 'is-ok' : 'is-down'" />
+                <span class="health-row__dot" :class="health?.status === 'ok' ? 'is-ok' : 'is-down'" />
                 <span class="health-row__text">{{ health ? health.status : '无法连接' }}</span>
               </div>
               <div class="health-row">
@@ -280,6 +268,16 @@ onBeforeUnmount(() => {
                 <span class="health-row__name">Redis</span>
                 <span class="health-row__dot" :class="health?.redis === 'up' ? 'is-ok' : 'is-down'" />
                 <span class="health-row__text">{{ health ? health.redis : '未知' }}</span>
+              </div>
+              <div class="health-row">
+                <span class="health-row__name">Worker</span>
+                <span
+                  class="health-row__dot"
+                  :class="health?.worker === 'up' || health?.worker === 'skipped' ? 'is-ok' : 'is-down'"
+                />
+                <span class="health-row__text">
+                  {{ health?.worker ?? '未知' }}{{ health?.queue_depth != null ? `（积压 ${health.queue_depth}）` : '' }}
+                </span>
               </div>
             </div>
           </section>
