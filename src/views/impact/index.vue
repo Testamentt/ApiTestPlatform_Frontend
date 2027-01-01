@@ -25,6 +25,7 @@ import type {
   ImpactDetail,
   ImpactSummary,
   OrphanRemapItem,
+  OrphanRemapSkipped,
   RegressionResult,
 } from '@/types'
 
@@ -137,11 +138,16 @@ const regressionRunning = ref(false)
 const hintLoading = ref(false)
 const remapping = ref(false)
 const remapTargets = reactive<Record<string, string>>({})
+const lastRemapSkipped = ref<OrphanRemapSkipped[]>([])
 
 interface OrphanRemapRow {
   rowKey: string
   case_id: number
   name: string
+  status: string | null
+  resolved: boolean
+  remapped: boolean
+  current_operation_id: string
   old_operation_id: string
   explicitOldOp: boolean
 }
@@ -150,30 +156,47 @@ const orphanRemapRows = computed<OrphanRemapRow[]>(() => {
   const list = selectedDetail.value?.orphaned_cases || []
   const out: OrphanRemapRow[] = []
   for (const item of list) {
-    const matched = item.matched_operation_ids || []
-    if (matched.length > 1) {
+    const matched = item.matched_operation_ids
+    const remapped = Array.isArray(matched) && matched.length === 0
+    const resolved = item.status === 'archived' || remapped
+    const status = item.status ?? null
+    const currentOp = item.operation_id || ''
+    if (Array.isArray(matched) && matched.length > 1) {
       for (const oldOp of matched) {
         out.push({
           rowKey: `${item.case_id}::${oldOp}`,
           case_id: item.case_id,
           name: item.name,
+          status,
+          resolved,
+          remapped: false,
+          current_operation_id: currentOp,
           old_operation_id: oldOp,
           explicitOldOp: true,
         })
       }
     } else {
-      const oldOp = matched[0] || item.operation_id || ''
+      // why：已迁移用例的 operation_id 已指向新接口，不能再当作"原 operation_id"展示
+      const oldOp = remapped ? '' : (matched?.[0] || item.operation_id || '')
       out.push({
         rowKey: `${item.case_id}::${oldOp}`,
         case_id: item.case_id,
         name: item.name,
+        status,
+        resolved,
+        remapped,
+        current_operation_id: currentOp,
         old_operation_id: oldOp,
-        explicitOldOp: Boolean(matched.length === 1 && matched[0] && matched[0] !== item.operation_id),
+        explicitOldOp: Boolean(
+          !remapped && matched && matched.length === 1 && matched[0] && matched[0] !== item.operation_id,
+        ),
       })
     }
   }
   return out
 })
+
+const hasUnresolvedOrphans = computed(() => orphanRemapRows.value.some((row) => !row.resolved))
 
 function initRemapTargets(detail: ImpactDetail): void {
   Object.keys(remapTargets).forEach((k) => {
@@ -181,13 +204,16 @@ function initRemapTargets(detail: ImpactDetail): void {
   })
   const remap = detail.suggested_remap || {}
   for (const item of detail.orphaned_cases || []) {
-    const matched = item.matched_operation_ids || []
-    if (matched.length > 1) {
+    const matched = item.matched_operation_ids
+    const remapped = Array.isArray(matched) && matched.length === 0
+    const resolved = item.status === 'archived' || remapped
+    if (resolved) continue
+    if (Array.isArray(matched) && matched.length > 1) {
       for (const oldOp of matched) {
         remapTargets[`${item.case_id}::${oldOp}`] = remap[oldOp] || ''
       }
     } else {
-      const oldOp = matched[0] || item.operation_id || ''
+      const oldOp = matched?.[0] || item.operation_id || ''
       remapTargets[`${item.case_id}::${oldOp}`] = remap[oldOp] || ''
     }
   }
@@ -244,6 +270,7 @@ async function selectAnalysis(analysisId: number): Promise<void> {
   const seq = ++selectSeq
   detailLoading.value = true
   lastRegression.value = null
+  lastRemapSkipped.value = []
   try {
     const detail = await getImpactDetail(analysisId)
     if (seq !== selectSeq) return
@@ -262,6 +289,7 @@ async function submitAnalyze(): Promise<void> {
   if (!doc) return
   analyzing.value = true
   lastRegression.value = null
+  lastRemapSkipped.value = []
   try {
     const res = await analyzeImpact({
       document: doc,
@@ -342,6 +370,7 @@ async function onRemapOrphans(): Promise<void> {
   if (!selectedDetail.value) return
   const items: OrphanRemapItem[] = []
   for (const row of orphanRemapRows.value) {
+    if (row.resolved) continue
     const target = (remapTargets[row.rowKey] || '').trim()
     if (target) {
       items.push(
@@ -355,17 +384,22 @@ async function onRemapOrphans(): Promise<void> {
     ElMessage.warning('请先为孤儿用例填写目标 operation_id')
     return
   }
+  const targetId = selectedDetail.value.analysis_id
   remapping.value = true
   try {
-    const res = await remapOrphans(selectedDetail.value.analysis_id, items)
-    if (res.skipped.length === 0) {
+    const res = await remapOrphans(targetId, items)
+    const skipped = res.skipped || []
+    if (skipped.length === 0) {
       ElMessage.success(`已完成 ${res.remapped.length} 条孤儿用例迁移（已置为 draft 待审核）`)
     } else {
       ElMessage.warning(
-        `迁移完成：成功 ${res.remapped.length} 条，跳过 ${res.skipped.length} 条`,
+        `迁移完成：成功 ${res.remapped.length} 条，跳过 ${skipped.length} 条`,
       )
     }
-    await selectAnalysis(selectedDetail.value.analysis_id)
+    await selectAnalysis(targetId)
+    if (selectedDetail.value?.analysis_id === targetId) {
+      lastRemapSkipped.value = skipped
+    }
   } catch {
     // why：拦截器已提示
   } finally {
@@ -686,7 +720,13 @@ onMounted(() => {
         <div v-if="selectedDetail.orphaned_cases.length" class="detail-block">
           <div class="detail-block__head">
             <h4 class="detail-block__title">孤儿用例迁移建议（已移除接口绑定）</h4>
-            <el-button size="small" type="primary" :loading="remapping" @click="onRemapOrphans">
+            <el-button
+              size="small"
+              type="primary"
+              :disabled="!hasUnresolvedOrphans"
+              :loading="remapping"
+              @click="onRemapOrphans"
+            >
               确认迁移（落草稿）
             </el-button>
           </div>
@@ -697,9 +737,15 @@ onMounted(() => {
               </template>
             </el-table-column>
             <el-table-column label="用例名称" prop="name" min-width="140" />
+            <el-table-column label="现态" width="110">
+              <template #default="{ row }">
+                <StatusTag v-if="row.status" :status="row.status" />
+                <span v-else>—</span>
+              </template>
+            </el-table-column>
             <el-table-column label="原 operation_id" min-width="140">
               <template #default="{ row }">
-                <span class="mono">{{ row.old_operation_id || '—' }}</span>
+                <span class="mono">{{ row.remapped ? '—（已迁移）' : (row.old_operation_id || '—') }}</span>
               </template>
             </el-table-column>
             <el-table-column label="目标 operation_id" min-width="200">
@@ -708,18 +754,39 @@ onMounted(() => {
                   v-model="remapTargets[row.rowKey]"
                   size="small"
                   class="mono"
-                  placeholder="填写新版本 operation_id"
+                  :disabled="row.resolved"
+                  :placeholder="
+                    row.status === 'archived'
+                      ? '已归档，无需迁移'
+                      : row.remapped
+                        ? (row.current_operation_id ? `已迁移至 ${row.current_operation_id}` : '已迁移')
+                        : '填写新版本 operation_id'
+                  "
                 />
               </template>
             </el-table-column>
             <el-table-column label="处置" width="84">
               <template #default="{ row }">
-                <el-button link type="warning" size="small" @click="onArchiveOrphan(row.case_id)">
-                  归档
+                <el-button
+                  link
+                  type="warning"
+                  size="small"
+                  :disabled="row.resolved"
+                  @click="onArchiveOrphan(row.case_id)"
+                >
+                  {{ row.status === 'archived' ? '已归档' : row.remapped ? '已迁移' : '归档' }}
                 </el-button>
               </template>
             </el-table-column>
           </el-table>
+          <div v-if="lastRemapSkipped.length" class="notice notice--warn orphan-skipped">
+            <div>
+              <strong>本次迁移跳过 {{ lastRemapSkipped.length }} 条：</strong>
+              <span v-for="(sk, idx) in lastRemapSkipped" :key="`${sk.case_id}-${idx}`">
+                #{{ sk.case_id }}（{{ sk.reason }}）<template v-if="idx < lastRemapSkipped.length - 1">；</template>
+              </span>
+            </div>
+          </div>
         </div>
 
         <!-- 未覆盖接口 -->
@@ -826,9 +893,13 @@ onMounted(() => {
 
 .impact-grid {
   display: grid;
-  grid-template-columns: 1.1fr 1fr;
+  grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr);
   gap: 16px;
   margin-bottom: 16px;
+}
+
+.impact-grid > * {
+  min-width: 0;
 }
 
 @media (max-width: 1024px) {
@@ -924,7 +995,7 @@ onMounted(() => {
     color: var(--tp-failed);
   }
   &.is-warn {
-    color: var(--tp-accent);
+    color: var(--tp-signal);
   }
 }
 
@@ -971,7 +1042,12 @@ onMounted(() => {
   margin: 0 0 8px;
   font-size: 13.5px;
   font-weight: 600;
-  color: var(--tp-ink-800);
+  color: var(--tp-ink-700);
+}
+
+.orphan-skipped {
+  margin-top: 10px;
+  margin-bottom: 0;
 }
 
 .breaking-item {

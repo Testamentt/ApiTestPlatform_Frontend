@@ -176,4 +176,19 @@ describe('AssertionEditor 组件', () => {
     await flushPromises()
     expect((valInput.element as HTMLInputElement).value).toBe('10.')
   })
+
+  it('值为 null 类型时点击 {{var}} 快捷按钮直接替换为模板而非拼接 null{{var}}', async () => {
+    const wrapper = mountEditor([{ path: 'data.id', op: 'eq', value: null }], ['order_id'])
+    await flushPromises()
+
+    const chip = wrapper.findAll('.var-chip').find((n) => n.text().includes('order_id'))
+    expect(chip).toBeTruthy()
+    await chip!.trigger('click')
+    await flushPromises()
+
+    const emitted = wrapper.emitted('update:modelValue')!
+    expect(emitted[emitted.length - 1][0]).toEqual([
+      { path: 'data.id', op: 'eq', value: '{{order_id}}' },
+    ])
+  })
 })

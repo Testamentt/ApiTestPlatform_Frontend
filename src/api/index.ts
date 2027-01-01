@@ -9,7 +9,7 @@ import axios, {
   type InternalAxiosRequestConfig,
 } from 'axios'
 import { ElMessage } from 'element-plus'
-import { useUserStore } from '@/stores/user'
+import { isValidApiToken, useUserStore } from '@/stores/user'
 import router from '@/router'
 import type { ApiResponse, HealthRead } from '@/types'
 
@@ -17,6 +17,8 @@ declare module 'axios' {
   interface AxiosRequestConfig {
     /** 静默错误：探活等后台请求失败时不弹全局错误 toast */
     silentError?: boolean
+    /** 免鉴权请求：不注入 Authorization 头，避免将令牌发送到公开端点 */
+    skipAuth?: boolean
   }
 }
 
@@ -38,11 +40,18 @@ export const http: AxiosInstance = axios.create({
   timeout: 15_000,
 })
 
-/** 请求拦截：存在 token 时注入 Bearer 头（/health 免鉴权，带过去后端也忽略） */
+/** 请求拦截：非免鉴权请求且存在合法可见 ASCII token 时注入 Bearer 头 */
 export function attachToken(config: InternalAxiosRequestConfig): InternalAxiosRequestConfig {
+  if (config.skipAuth) return config
   const userStore = useUserStore()
-  if (userStore.token) {
-    config.headers.set('Authorization', `Bearer ${userStore.token}`)
+  const token = userStore.token
+  if (token) {
+    if (!isValidApiToken(token)) {
+      // why：含非 ISO-8859-1 字符的令牌会在设置请求头时同步抛 TypeError，拦截并清理以防整站请求崩溃
+      userStore.clearToken()
+      return config
+    }
+    config.headers.set('Authorization', `Bearer ${token}`)
   }
   return config
 }
@@ -108,15 +117,31 @@ function formatErrorDetail(detail: unknown): string | undefined {
     const parts = detail
       .slice(0, 3)
       .map((item) => {
-        if (typeof item === 'string') return item
+        if (typeof item === 'string') return item.trim()
         if (item && typeof item === 'object') {
-          const obj = item as { loc?: unknown[]; msg?: unknown }
-          const loc = Array.isArray(obj.loc)
-            ? obj.loc.filter((seg) => seg !== 'body').join('.')
-            : ''
-          const msg = typeof obj.msg === 'string' ? obj.msg : ''
-          if (loc && msg) return `${loc}: ${msg}`
-          return msg || loc
+          const obj = item as {
+            field?: unknown
+            message?: unknown
+            loc?: unknown[]
+            msg?: unknown
+          }
+          const field =
+            typeof obj.field === 'string'
+              ? obj.field.trim()
+              : Array.isArray(obj.loc)
+                ? obj.loc
+                    .filter((seg) => seg !== 'body')
+                    .map((seg) => String(seg))
+                    .join('.')
+                : ''
+          const msg =
+            typeof obj.message === 'string'
+              ? obj.message.trim()
+              : typeof obj.msg === 'string'
+                ? obj.msg.trim()
+                : ''
+          if (field && msg) return `${field}: ${msg}`
+          return msg || field
         }
         return ''
       })
@@ -142,6 +167,27 @@ function extractBizMessage(error: AxiosError): string | undefined {
   return undefined
 }
 
+const AUTH_TOAST_DEDUP_MS = 3_000
+let lastAuthToastKey = ''
+let lastAuthToastAt = 0
+
+/** 重置 401/403 提示去重窗口（供单测隔离） */
+export function resetAuthToastDedup(): void {
+  lastAuthToastKey = ''
+  lastAuthToastAt = 0
+}
+
+function shouldShowAuthToast(status: number, message: string): boolean {
+  const now = Date.now()
+  const key = `${status}:${message}`
+  if (key === lastAuthToastKey && now - lastAuthToastAt < AUTH_TOAST_DEDUP_MS) {
+    return false
+  }
+  lastAuthToastKey = key
+  lastAuthToastAt = now
+  return true
+}
+
 /** 响应错误：401/403 清 token + 跳仪表盘引导重新配置；其余统一 toast + reject */
 export function handleResponseError(error: AxiosError): Promise<never> {
   const status = error.response?.status
@@ -153,7 +199,10 @@ export function handleResponseError(error: AxiosError): Promise<never> {
   if (status === 401 || status === 403) {
     const userStore = useUserStore()
     if (userStore.token) userStore.clearToken()
-    if (!silent) ElMessage.error(message)
+    // why：页面初始化并发请求同遇令牌失效时会同时 401/403，短窗去重避免重复错误弹窗刷屏
+    if (!silent && shouldShowAuthToast(status, message)) {
+      ElMessage.error(message)
+    }
     if (router.currentRoute.value.path !== '/dashboard') {
       void router.push({ path: '/dashboard', query: { needToken: '1' } })
     }
@@ -207,10 +256,34 @@ export function apiDelete<T = void>(url: string): Promise<T> {
   return request<T>({ method: 'DELETE', url })
 }
 
+const VALID_HEALTH_STATUS = new Set(['ok', 'degraded'])
+const VALID_DEP_STATUS = new Set(['up', 'down'])
+
+/** 校验健康探针返回体契约，防止反代 503/200 HTML 错误页被误判为合法降级状态 */
+export function isHealthRead(data: unknown): data is HealthRead {
+  if (data === null || typeof data !== 'object' || Array.isArray(data)) return false
+  const proto = Object.getPrototypeOf(data)
+  if (proto !== Object.prototype && proto !== null) return false
+  const rec = data as Record<string, unknown>
+  return (
+    typeof rec.status === 'string' &&
+    VALID_HEALTH_STATUS.has(rec.status) &&
+    typeof rec.db === 'string' &&
+    VALID_DEP_STATUS.has(rec.db) &&
+    typeof rec.redis === 'string' &&
+    VALID_DEP_STATUS.has(rec.redis)
+  )
+}
+
 /** 健康检查（免鉴权，部署探针语义；DB down 返回 503 时仍读取降级体，网络失败静默不刷屏 toast） */
-export function getHealth(): Promise<HealthRead> {
-  return apiGet<HealthRead>('/health', {
+export async function getHealth(): Promise<HealthRead> {
+  const data = await apiGet<unknown>('/health', {
     silentError: true,
+    skipAuth: true,
     validateStatus: (status) => status === 200 || status === 503,
   })
+  if (!isHealthRead(data)) {
+    throw new ApiRequestError('HEALTH_INVALID', '健康检查响应格式非法', data)
+  }
+  return data
 }

@@ -1,6 +1,6 @@
 <!-- 本项目编码格式：UTF-8（无 BOM）。 -->
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { MagicStick } from '@element-plus/icons-vue'
@@ -49,9 +49,22 @@ const applyMode = ref<FixPatchApplyMode>('update_to_draft')
 const applying = ref(false)
 const lastApplyResult = ref<FixPatchApplyResult | null>(null)
 
+let unmounted = false
+let generateSeq = 0
+let applySeq = 0
+
+onBeforeUnmount(() => {
+  unmounted = true
+})
+
 watch(
   () => props.detail.analysis_id,
   () => {
+    // why：切换分析记录时递增序号，丢弃前一条记录仍在途的生成/应用响应
+    generateSeq += 1
+    applySeq += 1
+    generating.value = false
+    applying.value = false
     selectedCandidateIds.value = []
     expandedPatchIds.value = []
     selectedApplyIds.value = []
@@ -120,14 +133,19 @@ function selectFailedCandidates(): void {
 }
 
 async function onGenerate(overrideCaseIds?: number[], forceOverride?: boolean): Promise<void> {
+  if (generating.value) return
+  const targetAnalysisId = props.detail.analysis_id
+  const seq = ++generateSeq
+  lastApplyResult.value = null
   generating.value = true
   try {
     const useIds = overrideCaseIds ?? selectedCandidateIds.value
-    const res = await generateFixPatches(props.detail.analysis_id, {
+    const res = await generateFixPatches(targetAnalysisId, {
       case_ids: useIds.length > 0 ? useIds.slice(0, MAX_SELECT) : null,
       include_regression_context: includeRegressionContext.value,
       force_regenerate: forceOverride ?? forceRegenerate.value,
     })
+    if (unmounted || seq !== generateSeq || props.detail.analysis_id !== targetAnalysisId) return
     lastGenResult.value = res
     if (res.timed_out) {
       ElMessage.warning(
@@ -142,7 +160,9 @@ async function onGenerate(overrideCaseIds?: number[], forceOverride?: boolean): 
   } catch {
     // why：全局拦截器已统一提示错误
   } finally {
-    generating.value = false
+    if (!unmounted && seq === generateSeq) {
+      generating.value = false
+    }
   }
 }
 
@@ -219,21 +239,32 @@ function statusTagType(status: FixPatchItem['validation_status']): 'success' | '
 }
 
 async function onApplySelected(): Promise<void> {
+  if (applying.value) return
   if (selectedApplyIds.value.length === 0) {
     ElMessage.warning('请先勾选待应用且校验通过的补丁')
     return
   }
+  const targetAnalysisId = props.detail.analysis_id
+  const caseIdsSnapshot = [...selectedApplyIds.value]
+  const modeSnapshot = applyMode.value
   try {
     await ElMessageBox.confirm(
-      `将对 ${selectedApplyIds.value.length} 条补丁执行「${applyMode.value === 'update_to_draft' ? '更新原用例为草稿' : '另存为新草稿'}」，应用后恒落为 draft 需人工 confirm 审核，确认继续？`,
+      `将对 ${caseIdsSnapshot.length} 条补丁执行「${modeSnapshot === 'update_to_draft' ? '更新原用例为草稿' : '另存为新草稿'}」，应用后恒落为 draft 需人工 confirm 审核，确认继续？`,
       '应用自愈补丁确认',
       { type: 'warning', confirmButtonText: '确认应用', cancelButtonText: '取消' },
     )
-    applying.value = true
-    const res = await applyFixPatches(props.detail.analysis_id, {
-      case_ids: selectedApplyIds.value,
-      mode: applyMode.value,
+  } catch {
+    return
+  }
+  if (unmounted || props.detail.analysis_id !== targetAnalysisId) return
+  const seq = ++applySeq
+  applying.value = true
+  try {
+    const res = await applyFixPatches(targetAnalysisId, {
+      case_ids: caseIdsSnapshot,
+      mode: modeSnapshot,
     })
+    if (unmounted || seq !== applySeq || props.detail.analysis_id !== targetAnalysisId) return
     lastApplyResult.value = res
     selectedApplyIds.value = []
     if (res.skipped.length === 0) {
@@ -243,9 +274,11 @@ async function onApplySelected(): Promise<void> {
     }
     emit('updated')
   } catch {
-    // why：取消确认框或全局拦截器已提示
+    // why：全局拦截器已提示
   } finally {
-    applying.value = false
+    if (!unmounted && seq === applySeq) {
+      applying.value = false
+    }
   }
 }
 
@@ -453,6 +486,8 @@ function goDraftCases(): void {
         size="small"
         type="warning"
         plain
+        :loading="generating"
+        :disabled="generating"
         @click="onRegenerateDriftSkipped"
       >
         重新生成跳过项
@@ -601,7 +636,7 @@ function goDraftCases(): void {
   margin-bottom: 8px;
 
   &.is-changed {
-    border-color: var(--tp-accent);
+    border-color: var(--tp-signal);
     background: #fffaf5;
   }
 }
@@ -614,8 +649,12 @@ function goDraftCases(): void {
 
 .diff-panes {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
+}
+
+.diff-pane {
+  min-width: 0;
 }
 
 .diff-pane__label {

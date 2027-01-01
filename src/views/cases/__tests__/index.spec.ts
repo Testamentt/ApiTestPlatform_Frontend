@@ -578,4 +578,41 @@ describe('用例管理：路由过滤、单条归档与批量治理', () => {
     await flushPromises()
     expect(mocks.error).toHaveBeenCalledWith('切回单步前请先清理路径、参数、请求体或断言中的 {{var}} 模板')
   })
+
+  it('当前页为空但 total > 0 时自动回退到最大有效页并仅重拉一次', async () => {
+    mocks.listCases
+      .mockResolvedValueOnce(pageOf([makeCase({ id: 1 })]))
+      .mockResolvedValueOnce({ items: [], total: 40, page: 3, page_size: 20 })
+      .mockResolvedValueOnce({ items: [makeCase({ id: 21, name: '第二页用例' })], total: 40, page: 2, page_size: 20 })
+
+    const view = mountView()
+    await flushPromises()
+    const vm = wrapperVm(view)
+    vm.onPageChange(3)
+    await flushPromises()
+
+    expect(vm.filter.page).toBe(2)
+    expect(mocks.listCases).toHaveBeenLastCalledWith(expect.objectContaining({ page: 2, page_size: 20 }))
+    expect(view.text()).toContain('第二页用例')
+
+    // 若回退后依然返回空列表，最多只重拉一次不死循环
+    mocks.listCases
+      .mockResolvedValueOnce({ items: [], total: 40, page: 4, page_size: 20 })
+      .mockResolvedValueOnce({ items: [], total: 40, page: 2, page_size: 20 })
+    const callsBefore = mocks.listCases.mock.calls.length
+    vm.onPageChange(4)
+    await flushPromises()
+    expect(vm.filter.page).toBe(2)
+    expect(mocks.listCases).toHaveBeenCalledTimes(callsBefore + 2)
+  })
 })
+
+function wrapperVm(view: ReturnType<typeof mount>): {
+  filter: { page: number; page_size: number }
+  onPageChange: (page: number) => void
+} {
+  return view.vm as unknown as {
+    filter: { page: number; page_size: number }
+    onPageChange: (page: number) => void
+  }
+}

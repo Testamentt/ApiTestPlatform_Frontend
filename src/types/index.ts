@@ -17,11 +17,18 @@ export interface Page<T> {
   page_size: number
 }
 
-/** 业务错误响应（后端 AppError 统一格式） */
+/** 后端校验错误条目（对齐 app/core/exceptions.py format_validation_errors） */
+export interface ValidationErrorItem {
+  field: string
+  message: string
+  type?: string
+}
+
+/** 业务错误响应（后端 AppError / RequestValidationError 统一格式） */
 export interface ApiErrorBody {
   code: string
   message: string
-  detail?: string | null
+  detail?: string | ValidationErrorItem[] | null
 }
 
 // ---------- 状态枚举（对齐 app/models/enums.py） ----------
@@ -82,22 +89,22 @@ export interface CaseCreate {
   params?: Record<string, unknown> | null
   body?: Record<string, unknown> | null
   expected_status?: number
-  assertions?: unknown[] | null
+  assertions?: AssertionItem[] | null
   /** 缺省时后端按 positive 落库（与加列前的存量行为一致） */
   case_type?: CaseTypeValue
   steps?: CaseStep[] | null
 }
 
 export interface CaseUpdate {
-  name?: string | null
-  method?: HttpMethod | null
-  path?: string | null
-  operation_id?: string | null
+  name?: string
+  method?: HttpMethod
+  path?: string
+  operation_id?: string
   params?: Record<string, unknown> | null
   body?: Record<string, unknown> | null
-  expected_status?: number | null
-  assertions?: unknown[] | null
-  case_type?: CaseTypeValue | null
+  expected_status?: number
+  assertions?: AssertionItem[] | null
+  case_type?: CaseTypeValue
   steps?: CaseStep[] | null
 }
 
@@ -236,7 +243,7 @@ export interface HealthRead {
   status: 'ok' | 'degraded'
   db: 'up' | 'down'
   redis: 'up' | 'down'
-  worker?: 'up' | 'down' | 'skipped' | 'unknown'
+  worker?: 'up' | 'busy' | 'down' | 'skipped' | 'unknown'
   queue_depth?: number | null
 }
 

@@ -1,6 +1,6 @@
 <!-- 本项目编码格式：UTF-8（无 BOM）。 -->
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { VideoPlay, Refresh } from '@element-plus/icons-vue'
@@ -13,6 +13,7 @@ import {
   POLL_MAX_CONSECUTIVE_ERRORS,
   POLL_MAX_DURATION_MS,
   hasActiveTasks,
+  isActiveStatus,
   nextDelay,
   shouldKeepPolling,
   type PollDecisionReason,
@@ -53,6 +54,7 @@ let autoStopped = false
 let unmounted = false
 let loadSeq = 0
 let resultsSeq = 0
+let reportSeq = 0
 /** 列表上方提示条文案，'' 表示不显示 */
 const pollHint = ref('')
 
@@ -108,7 +110,10 @@ function updateHint(reason: PollDecisionReason, delayMs: number): void {
 
 function syncPolling(): void {
   if (unmounted) return
-  if (!hasActiveTasks(rows.value)) {
+  const drawerActive = Boolean(
+    drawerVisible.value && drawerTask.value && isActiveStatus(drawerTask.value.status),
+  )
+  if (!hasActiveTasks(rows.value) && !drawerActive) {
     stopPolling()
     updateHint('inactive', 0)
     return
@@ -247,6 +252,14 @@ function caseLabel(caseItem: TestCase): string {
   return `#${caseItem.id} · ${caseItem.method} ${caseItem.path} · ${caseItem.name}`
 }
 
+function resetIncompatibleStatusFilter(nextStatus?: TaskStatus): void {
+  const targetStatus = nextStatus ?? 'pending'
+  if (filter.status && filter.status !== targetStatus) {
+    filter.status = ''
+    filter.page = 1
+  }
+}
+
 async function submitCreate(): Promise<void> {
   if (selectedCaseIds.value.length === 0) {
     ElMessage.warning('请至少选择一个用例')
@@ -261,6 +274,7 @@ async function submitCreate(): Promise<void> {
     })
     ElMessage.success(`任务已创建（#${task.id}），Lookup-Create 幂等：同输入返回同一任务`)
     createVisible.value = false
+    resetIncompatibleStatusFilter(task.status)
     filter.page = 1
     await loadTasks({ manual: true })
     // 新建任务通常非终态，立即打开结果抽屉观察执行
@@ -294,12 +308,20 @@ async function loadResults(taskId: number): Promise<void> {
     if (unmounted || seq !== resultsSeq) return
     drawerTask.value = data.task
     drawerResults.value = data.results
+    // why：离页高亮任务进入抽屉后，需靠 syncPolling 接管轮询并在终态时及时停表
+    if (timer === undefined || !isActiveStatus(data.task.status)) {
+      syncPolling()
+    }
   } catch {
     if (!unmounted && seq === resultsSeq) drawerResults.value = []
   } finally {
     if (!unmounted && seq === resultsSeq) drawerLoading.value = false
   }
 }
+
+watch(drawerVisible, (visible) => {
+  if (!visible) syncPolling()
+})
 
 /** 执行结果 status → StatusTag 词汇（junit_parser：pass/fail/error/skipped） */
 function resultTagStatus(status: string): string {
@@ -317,29 +339,43 @@ const reportTaskId = ref<number | null>(null)
 const activeTraceCaseId = ref<number | null>(null)
 
 function resolveReportUrl(reportLink: string): string | null {
+  const raw = reportLink.trim()
+  // why：协议相对路径与反斜杠在浏览器 URL 解析中可绕过同源检查导致令牌外泄
+  if (!raw || raw.startsWith('//') || raw.startsWith('/\\') || raw.includes('\\')) {
+    return null
+  }
   const apiBase = (http.defaults.baseURL || '/api/v1').replace(/\/+$/, '')
-  if (/^https?:\/\//i.test(reportLink)) {
+  const allowedOrigins = new Set<string>([window.location.origin])
+  let apiOrigin: string | null = null
+  if (/^https?:\/\//i.test(apiBase)) {
     try {
-      const target = new URL(reportLink)
-      const allowedOrigins = new Set<string>([window.location.origin])
-      if (/^https?:\/\//i.test(apiBase)) {
-        allowedOrigins.add(new URL(apiBase).origin)
-      }
-      if (!allowedOrigins.has(target.origin)) {
-        return null
-      }
-      return target.toString()
+      apiOrigin = new URL(apiBase).origin
+      allowedOrigins.add(apiOrigin)
     } catch {
       return null
     }
   }
-  if (reportLink.startsWith('/api/v1/')) {
-    return `${apiBase}${reportLink.slice('/api/v1'.length)}`
+
+  let candidate = raw
+  if (raw.startsWith('/api/v1/')) {
+    candidate = `${apiBase}${raw.slice('/api/v1'.length)}`
+  } else if (raw.startsWith('/') && apiOrigin) {
+    candidate = `${apiOrigin}${raw}`
   }
-  if (/^https?:\/\//i.test(apiBase)) {
-    return `${new URL(apiBase).origin}${reportLink}`
+
+  let resolved: URL
+  try {
+    resolved = new URL(candidate, window.location.origin)
+  } catch {
+    return null
   }
-  return reportLink
+  if (resolved.protocol !== 'http:' && resolved.protocol !== 'https:') {
+    return null
+  }
+  if (!allowedOrigins.has(resolved.origin)) {
+    return null
+  }
+  return resolved.toString()
 }
 
 function viewReport(task: Task): void {
@@ -352,12 +388,14 @@ function viewReport(task: Task): void {
     ElMessage.error('拒绝加载非同源报告链接，防止令牌外泄')
     return
   }
+  const seq = ++reportSeq
   void (async () => {
     try {
-      const html = await apiGet<string>(targetUrl, { baseURL: '' })
+      const html = await apiGet<string>(targetUrl, { baseURL: '', responseType: 'text' })
+      if (unmounted || seq !== reportSeq) return
       reportTaskId.value = task.id
       reportTitle.value = `任务 #${task.id} 执行报告`
-      reportHtml.value = html
+      reportHtml.value = typeof html === 'string' ? html : String(html ?? '')
       reportVisible.value = true
     } catch {
       // why：拦截器已提示（401 会清 token 跳转；404 说明报告未生成）
@@ -423,8 +461,9 @@ async function onCancel(row: Task): Promise<void> {
 
 async function onRetry(row: Task): Promise<void> {
   try {
-    await retryTask(row.id)
+    const retried = await retryTask(row.id)
     ElMessage.success(`任务 #${row.id} 已重新入队`)
+    resetIncompatibleStatusFilter(retried?.status)
     await loadTasks({ manual: true })
   } catch {
     // why：拦截器已提示（仅 failed 可重试）
@@ -435,6 +474,8 @@ async function onRerun(row: Task): Promise<void> {
   try {
     const fresh = await rerunTask(row.id)
     ElMessage.success(`已发起重跑（新任务 #${fresh.id}）`)
+    resetIncompatibleStatusFilter(fresh?.status)
+    filter.page = 1
     await loadTasks({ manual: true })
   } catch {
     // why：拦截器已提示
@@ -468,6 +509,8 @@ function inspectHighlighted(): void {
     return
   }
   drawerTask.value = null
+  drawerResults.value = []
+  activeTraceCaseId.value = null
   drawerVisible.value = true
   void loadResults(highlightedTaskId.value)
 }
@@ -630,7 +673,8 @@ onBeforeUnmount(() => {
 
     <!-- 结果抽屉 -->
     <el-drawer v-model="drawerVisible" size="520px" :title="drawerTask ? `任务 #${drawerTask.id} 执行结果` : '执行结果'">
-      <div v-if="drawerTask" v-loading="drawerLoading">
+      <div v-loading="drawerLoading" class="drawer-body">
+        <template v-if="drawerTask">
         <div class="result-meta">
           <div class="result-meta__row">
             <span class="result-meta__label">状态</span>
@@ -757,6 +801,10 @@ onBeforeUnmount(() => {
         </div>
         <div v-if="!drawerLoading && drawerResults.length === 0" class="result-empty">
           暂无逐用例结果{{ drawerTask.status === 'running' ? '（执行中）' : '' }}
+        </div>
+        </template>
+        <div v-else-if="!drawerLoading" class="result-empty drawer-empty-error">
+          未能加载任务结果（任务可能不存在或请求失败），请关闭后重试
         </div>
       </div>
     </el-drawer>
@@ -899,6 +947,10 @@ onBeforeUnmount(() => {
   text-align: center;
   font-size: 13px;
   color: var(--tp-ink-400);
+}
+
+.drawer-body {
+  min-height: 160px;
 }
 
 .report-frame {

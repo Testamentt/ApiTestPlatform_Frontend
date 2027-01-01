@@ -42,6 +42,15 @@ const ALLOWED_SCHEMA_KEYS = new Set<string>([
   'nullable',
   'additionalProperties',
 ])
+const ALLOWED_SCHEMA_TYPES = new Set<string>([
+  'object',
+  'array',
+  'string',
+  'integer',
+  'number',
+  'boolean',
+  'null',
+])
 const MAX_SCHEMA_DEPTH = 8
 const MAX_SCHEMA_NODES = 100
 const MAX_SCHEMA_BYTES = 16_384
@@ -154,13 +163,59 @@ function validateSchemaNode(
       return `schema 包含未允许的关键字: ${key}`
     }
   }
-  if (rec.properties && typeof rec.properties === 'object' && !Array.isArray(rec.properties)) {
+  if ('type' in rec) {
+    if (typeof rec.type !== 'string' || !ALLOWED_SCHEMA_TYPES.has(rec.type)) {
+      return `schema.type 非法: ${String(rec.type)}`
+    }
+  }
+  if ('nullable' in rec && typeof rec.nullable !== 'boolean') {
+    return 'schema.nullable 必须是布尔值'
+  }
+  if ('additionalProperties' in rec && typeof rec.additionalProperties !== 'boolean') {
+    return 'schema.additionalProperties 必须是布尔值'
+  }
+  if ('required' in rec) {
+    if (!Array.isArray(rec.required) || rec.required.some((item) => typeof item !== 'string')) {
+      return 'schema.required 必须是字符串数组'
+    }
+  }
+  if ('enum' in rec) {
+    if (!Array.isArray(rec.enum) || rec.enum.length === 0) {
+      return 'schema.enum 必须是非空数组'
+    }
+  }
+  if ('minimum' in rec && (typeof rec.minimum !== 'number' || !Number.isFinite(rec.minimum))) {
+    return 'schema.minimum 必须是有限数字'
+  }
+  if ('maximum' in rec && (typeof rec.maximum !== 'number' || !Number.isFinite(rec.maximum))) {
+    return 'schema.maximum 必须是有限数字'
+  }
+  if (
+    'minLength' in rec &&
+    (typeof rec.minLength !== 'number' || !Number.isInteger(rec.minLength) || rec.minLength < 0)
+  ) {
+    return 'schema.minLength 必须是非负整数'
+  }
+  if (
+    'maxLength' in rec &&
+    (typeof rec.maxLength !== 'number' || !Number.isInteger(rec.maxLength) || rec.maxLength < 0)
+  ) {
+    return 'schema.maxLength 必须是非负整数'
+  }
+  if ('properties' in rec) {
+    if (
+      typeof rec.properties !== 'object' ||
+      rec.properties === null ||
+      Array.isArray(rec.properties)
+    ) {
+      return 'schema.properties 必须是对象'
+    }
     for (const sub of Object.values(rec.properties as Record<string, unknown>)) {
       const err = validateSchemaNode(sub, depth + 1, counter)
       if (err) return err
     }
   }
-  if (rec.items !== undefined) {
+  if ('items' in rec) {
     const err = validateSchemaNode(rec.items, depth + 1, counter)
     if (err) return err
   }
@@ -182,9 +237,12 @@ export function validateAssertionRule(
   }
   if (
     (kind === 'elapsed_ms' || op === 'lt' || op === 'le' || op === 'gt' || op === 'ge') &&
-    typeof value !== 'number'
+    (typeof value !== 'number' || !Number.isFinite(value))
   ) {
-    return '数值比较或 elapsed_ms 的期望值必须是数字'
+    return '数值比较或 elapsed_ms 的期望值必须是有限数字'
+  }
+  if (typeof value === 'number' && !Number.isFinite(value)) {
+    return '断言期望值不能为 NaN 或 Infinity'
   }
   if (kind === 'header' && typeof value !== 'string') {
     return 'header.* 断言的期望值必须是字符串'

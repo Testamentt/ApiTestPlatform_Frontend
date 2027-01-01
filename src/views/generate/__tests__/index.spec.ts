@@ -19,6 +19,7 @@ const mocks = vi.hoisted(() => ({
   success: vi.fn(),
   warning: vi.fn(),
   error: vi.fn(),
+  prompt: vi.fn(),
 }))
 
 vi.mock('vue-router', () => ({
@@ -41,7 +42,7 @@ vi.mock('element-plus', () => ({
     error: mocks.error,
     info: vi.fn(),
   },
-  ElMessageBox: { prompt: vi.fn(), confirm: vi.fn() },
+  ElMessageBox: { prompt: mocks.prompt, confirm: vi.fn() },
 }))
 
 function makeTask(
@@ -205,5 +206,102 @@ describe('generate 终态判定', () => {
     expect(mocks.warning).toHaveBeenCalled()
     expect(String(mocks.warning.mock.calls[0][0])).toContain('超时中断')
     expect(mocks.listCases).toHaveBeenCalledTimes(2)
+  })
+
+  it('组件在 submitGenerate / pollOnce / onConfirmDraft 在途时卸载，不启动孤儿轮询也不弹提示', async () => {
+    let resolveCreate!: (task: GenerationTask) => void
+    mocks.createGeneration.mockImplementationOnce(
+      () => new Promise<GenerationTask>((r) => { resolveCreate = r }),
+    )
+    const wrapper = mountView()
+    await flushPromises()
+    const vm = wrapper.vm as unknown as {
+      docText: string
+      submitGenerate: () => Promise<void>
+      onConfirmDraft: (row: { id: number }) => Promise<void>
+    }
+    vm.docText = '{"openapi":"3.0.3","paths":{"/ping":{"get":{}}}}'
+    const pendingSubmit = vm.submitGenerate()
+    wrapper.unmount()
+    resolveCreate(makeTask('running', null))
+    await pendingSubmit
+    await vi.advanceTimersByTimeAsync(60_000)
+
+    expect(mocks.success).not.toHaveBeenCalled()
+    expect(mocks.getGeneration).not.toHaveBeenCalled()
+
+    // 卸载 mid-pollOnce：终态响应回来后不得弹 toast 或刷新草稿
+    let resolvePoll!: (task: GenerationTask) => void
+    mocks.getGeneration.mockImplementationOnce(
+      () => new Promise<GenerationTask>((r) => { resolvePoll = r }),
+    )
+    const w2 = mountView()
+    await flushPromises()
+    const initialListCalls = mocks.listCases.mock.calls.length
+    const vm2 = w2.vm as unknown as {
+      genTask: GenerationTask | null
+      startPolling: (id: number) => void
+    }
+    vm2.genTask = makeTask('running', null)
+    vm2.startPolling(1)
+    await vi.advanceTimersByTimeAsync(2000)
+    w2.unmount()
+    resolvePoll(makeTask('success', { draft_created: 3, partial: false }))
+    await flushPromises()
+    expect(mocks.success).not.toHaveBeenCalled()
+    expect(mocks.listCases).toHaveBeenCalledTimes(initialListCalls)
+
+    // 卸载 mid-onConfirmDraft：确认激活不继续弹 toast
+    let resolveConfirm!: () => void
+    mocks.prompt.mockResolvedValueOnce({ value: 'alice' })
+    mocks.confirmCase.mockImplementationOnce(() => new Promise<void>((r) => { resolveConfirm = r }))
+    const w3 = mountView()
+    await flushPromises()
+    const vm3 = w3.vm as unknown as { onConfirmDraft: (row: { id: number }) => Promise<void> }
+    const pendingConfirm = vm3.onConfirmDraft({ id: 9 })
+    await flushPromises()
+    w3.unmount()
+    resolveConfirm()
+    await pendingConfirm
+    expect(mocks.success).not.toHaveBeenCalled()
+  })
+
+  it('连续失败或超时停表后展示停止提示且隐藏脉冲点，点「刷新进度」立即发起 pollOnce', async () => {
+    mocks.getGeneration.mockRejectedValue(new Error('network'))
+    const wrapper = mountView()
+    await flushPromises()
+    const vm = wrapper.vm as unknown as {
+      genTask: GenerationTask | null
+      startPolling: (id: number) => void
+      resumePolling: () => void
+    }
+    vm.genTask = makeTask('running', null)
+    vm.startPolling(1)
+    await flushPromises()
+    expect(wrapper.find('.gen-progress__pulse').exists()).toBe(true)
+
+    // 推进至连续 5 次失败触发停表
+    await vi.advanceTimersByTimeAsync(10 * 60_000)
+    await flushPromises()
+    expect(mocks.error).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('.gen-progress__pulse').exists()).toBe(false)
+    expect(wrapper.find('.gen-progress__wait').text()).toContain('自动刷新已停止')
+    expect(wrapper.find('.gen-progress__wait').text()).not.toContain('LLM 生成中')
+
+    // 点「刷新进度」应立即调用 getGeneration，无需干等 2s
+    const callsBefore = mocks.getGeneration.mock.calls.length
+    mocks.getGeneration.mockResolvedValueOnce(makeTask('running', null))
+    vm.resumePolling()
+    await flushPromises()
+    expect(mocks.getGeneration).toHaveBeenCalledTimes(callsBefore + 1)
+    expect(wrapper.find('.gen-progress__pulse').exists()).toBe(true)
+
+    // 超过 30 分钟会话超时停表同样隐藏脉冲并展示超时提示
+    mocks.getGeneration.mockResolvedValue(makeTask('running', null))
+    await vi.advanceTimersByTimeAsync(31 * 60_000)
+    await flushPromises()
+    expect(wrapper.find('.gen-progress__pulse').exists()).toBe(false)
+    expect(wrapper.find('.gen-progress__wait').text()).toContain('轮询超时')
+    wrapper.unmount()
   })
 })

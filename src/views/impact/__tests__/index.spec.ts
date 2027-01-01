@@ -103,14 +103,28 @@ const TableStub = defineComponent({
 })
 
 const InputStub = defineComponent({
-  props: { modelValue: { type: String, default: '' }, type: { type: String, default: 'text' } },
+  props: {
+    modelValue: { type: String, default: '' },
+    type: { type: String, default: 'text' },
+    disabled: Boolean,
+    placeholder: { type: String, default: '' },
+  },
   emits: ['update:modelValue'],
   setup(props, { emit }) {
     return () =>
       h(props.type === 'textarea' ? 'textarea' : 'input', {
         value: props.modelValue,
+        disabled: props.disabled,
+        placeholder: props.placeholder,
         onInput: (e: Event) => emit('update:modelValue', (e.target as HTMLInputElement).value),
       })
+  },
+})
+
+const StatusTagStub = defineComponent({
+  props: { status: { type: String, default: '' } },
+  setup(props) {
+    return () => h('span', { class: 'status-tag-stub', 'data-status': props.status }, props.status)
   },
 })
 
@@ -129,7 +143,7 @@ function mountView() {
         'el-upload': { template: '<div><slot /></div>' },
         'el-tag': { template: '<span class="tag"><slot /></span>' },
         'el-pagination': true,
-        StatusTag: true,
+        StatusTag: StatusTagStub,
         FixPatchPanel: true,
       },
       directives: { loading: { mounted: () => undefined } },
@@ -360,5 +374,95 @@ describe('变更影响分析与版本库视图', () => {
     await view.findAll('button').find((b) => b.text().trim() === '归档')!.trigger('click')
     await flushPromises()
     expect(mocks.archiveCase).toHaveBeenCalledWith(21)
+  })
+
+  it('已迁移或已归档孤儿展示现态且禁用编辑与提交，并在表下展示跳过原因', async () => {
+    const mixedDetail: ImpactDetail = {
+      analysis_id: 15,
+      old_version: 'v1',
+      new_version: 'v2',
+      added_ops: ['newUsersV2', 'newActive'],
+      removed_ops: ['oldUsers', 'oldArchived', 'oldActive'],
+      changed_ops: [],
+      breaking_changed_ops: [],
+      breaking_details: {},
+      affected_cases: [],
+      affected_summary: { total: 0 },
+      orphaned_case_ids: [31, 32, 33],
+      orphaned_cases: [
+        {
+          case_id: 31,
+          name: '已迁移用例',
+          method: 'GET',
+          path: '/users',
+          status: 'draft',
+          operation_id: 'newUsersV2',
+          matched_operation_ids: [],
+        },
+        {
+          case_id: 32,
+          name: '已归档用例',
+          method: 'GET',
+          path: '/old',
+          status: 'archived',
+          operation_id: 'oldArchived',
+          matched_operation_ids: ['oldArchived'],
+        },
+        {
+          case_id: 33,
+          name: '待迁移用例',
+          method: 'GET',
+          path: '/active',
+          status: 'active',
+          operation_id: 'oldActive',
+          matched_operation_ids: ['oldActive'],
+        },
+      ],
+      suggested_remap: {
+        newUsersV2: 'shouldNotFill',
+        oldArchived: 'shouldNotFillArchived',
+        oldActive: 'newActive',
+      },
+      untested_ops: [],
+      has_fix_hint: false,
+      fix_hint_endpoint: '',
+      created_at: '2026-12-15T00:00:00',
+    }
+    mocks.getImpactDetail.mockResolvedValue(mixedDetail)
+    mocks.remapOrphans.mockResolvedValue({
+      analysis_id: 15,
+      remapped: [],
+      skipped: [{ case_id: 33, reason: '目标 operation_id 不存在于新版本' }],
+    })
+
+    const view = mountView()
+    await flushPromises()
+    await view.findAll('button').find((b) => b.text().trim() === '查看')!.trigger('click')
+    await flushPromises()
+
+    // 找到孤儿迁移表格（包含"原 operation_id"列）
+    const orphanRows = view
+      .findAll('.table-stub__row')
+      .filter((r) => r.find('[data-label="原 operation_id"]').exists())
+    expect(orphanRows).toHaveLength(3)
+
+    // 行 1（已迁移）：现态 StatusTag=draft，"原 operation_id"不展示新 operation_id，输入与归档均禁用
+    expect(orphanRows[0].find('.status-tag-stub').attributes('data-status')).toBe('draft')
+    expect(orphanRows[0].find('[data-label="原 operation_id"]').text()).not.toContain('newUsersV2')
+    expect(orphanRows[0].find('input').attributes('disabled')).toBeDefined()
+    expect(orphanRows[0].find('button').attributes('disabled')).toBeDefined()
+
+    // 行 2（已归档）：现态 StatusTag=archived，输入与归档均禁用
+    expect(orphanRows[1].find('.status-tag-stub').attributes('data-status')).toBe('archived')
+    expect(orphanRows[1].find('input').attributes('disabled')).toBeDefined()
+    expect(orphanRows[1].find('button').attributes('disabled')).toBeDefined()
+
+    // 行 3（待迁移）：仅提交未处置行，并在表格下方渲染跳过明细
+    await view.findAll('button').find((b) => b.text().includes('确认迁移'))!.trigger('click')
+    await flushPromises()
+    expect(mocks.remapOrphans).toHaveBeenCalledWith(15, [
+      { case_id: 33, new_operation_id: 'newActive' },
+    ])
+    expect(view.find('.orphan-skipped').text()).toContain('#33（目标 operation_id 不存在于新版本）')
   })
 })

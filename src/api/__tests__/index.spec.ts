@@ -1,8 +1,17 @@
 // 本项目编码格式：UTF-8（无 BOM）。
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AxiosHeaders, type AxiosError, type AxiosResponse, type InternalAxiosRequestConfig } from 'axios'
 import { createPinia, setActivePinia } from 'pinia'
-import { ApiRequestError, attachToken, handleResponseError, unwrapResponse } from '@/api'
+import {
+  ApiRequestError,
+  attachToken,
+  getHealth,
+  handleResponseError,
+  http,
+  isHealthRead,
+  resetAuthToastDedup,
+  unwrapResponse,
+} from '@/api'
 import { useUserStore } from '@/stores/user'
 
 // why：拦截器依赖 ElMessage 与 router，测试中以 vi.mock 替换真实实现，避免 DOM/导航副作用
@@ -17,8 +26,8 @@ vi.mock('@/router', () => ({
 import { ElMessage } from 'element-plus'
 import router from '@/router'
 
-function makeConfig(): InternalAxiosRequestConfig {
-  return { headers: new AxiosHeaders() } as InternalAxiosRequestConfig
+function makeConfig(extra: Partial<InternalAxiosRequestConfig> = {}): InternalAxiosRequestConfig {
+  return { headers: new AxiosHeaders(), ...extra } as InternalAxiosRequestConfig
 }
 
 function makeError(partial: { status?: number; body?: unknown }): AxiosError {
@@ -44,6 +53,24 @@ describe('attachToken', () => {
     // AxiosHeaders.get 未命中时返回 undefined
     expect(config.headers.get('Authorization')).toBeUndefined()
   })
+
+  it('skipAuth=true 时即使存在 token 也不注入 Authorization 头', () => {
+    setActivePinia(createPinia())
+    useUserStore().setToken('secret')
+    const config = makeConfig({ skipAuth: true })
+    attachToken(config)
+    expect(config.headers.get('Authorization')).toBeUndefined()
+  })
+
+  it('内存中残留非法非 ASCII token 时跳过注入并清理，不抛 TypeError', () => {
+    setActivePinia(createPinia())
+    const store = useUserStore()
+    store.token = '中文令牌'
+    const config = makeConfig()
+    expect(() => attachToken(config)).not.toThrow()
+    expect(config.headers.get('Authorization')).toBeUndefined()
+    expect(store.token).toBe('')
+  })
 })
 
 describe('unwrapResponse', () => {
@@ -63,10 +90,57 @@ describe('unwrapResponse', () => {
   })
 })
 
+describe('getHealth 与 isHealthRead 校验', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it('合法探针响应通过校验，且请求配置启用 skipAuth 与 silentError', async () => {
+    const requestSpy = vi.spyOn(http, 'request').mockResolvedValueOnce({
+      status: 200,
+      data: { status: 'ok', db: 'up', redis: 'up', worker: 'up', queue_depth: 0 },
+    } as AxiosResponse)
+
+    const result = await getHealth()
+    expect(result).toEqual({ status: 'ok', db: 'up', redis: 'up', worker: 'up', queue_depth: 0 })
+    const passedConfig = requestSpy.mock.calls[0][0]
+    expect(passedConfig.url).toBe('/health')
+    expect(passedConfig.skipAuth).toBe(true)
+    expect(passedConfig.silentError).toBe(true)
+    expect(passedConfig.validateStatus?.(200)).toBe(true)
+    expect(passedConfig.validateStatus?.(503)).toBe(true)
+    expect(passedConfig.validateStatus?.(500)).toBe(false)
+  })
+
+  it('反代返回 HTML 错误页或结构残缺对象时抛出 HEALTH_INVALID', async () => {
+    vi.spyOn(http, 'request')
+      .mockResolvedValueOnce({
+        status: 503,
+        data: '<html><body>503 Service Temporarily Unavailable</body></html>',
+      } as AxiosResponse)
+      .mockResolvedValueOnce({
+        status: 200,
+        data: { status: 'ok', db: 'invalid', redis: 'up' },
+      } as AxiosResponse)
+
+    await expect(getHealth()).rejects.toMatchObject({ code: 'HEALTH_INVALID' })
+    await expect(getHealth()).rejects.toMatchObject({ code: 'HEALTH_INVALID' })
+
+    expect(isHealthRead(null)).toBe(false)
+    expect(isHealthRead([])).toBe(false)
+    expect(isHealthRead({ status: 'degraded', db: 'down', redis: 'up' })).toBe(true)
+  })
+})
+
 describe('handleResponseError', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
+    resetAuthToastDedup()
     vi.clearAllMocks()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
   })
 
   it('401 清除 token、提示并跳转仪表盘引导重新配置', async () => {
@@ -87,6 +161,21 @@ describe('handleResponseError', () => {
       handleResponseError(makeError({ status: 403, body: { code: 'AUTH_INVALID', message: 'Token 无效' } })),
     ).rejects.toMatchObject({ code: 'AUTH_INVALID' })
     expect(store.token).toBe('')
+  })
+
+  it('短窗口内重复 401/403 去重不刷屏，窗口过后恢复提示', async () => {
+    vi.useFakeTimers()
+    const err = () =>
+      makeError({ status: 401, body: { code: 'AUTH_REQUIRED', message: '缺少 Bearer Token' } })
+
+    await expect(handleResponseError(err())).rejects.toMatchObject({ code: 'AUTH_REQUIRED' })
+    await expect(handleResponseError(err())).rejects.toMatchObject({ code: 'AUTH_REQUIRED' })
+    await expect(handleResponseError(err())).rejects.toMatchObject({ code: 'AUTH_REQUIRED' })
+    expect(ElMessage.error).toHaveBeenCalledTimes(1)
+
+    vi.advanceTimersByTime(3_000)
+    await expect(handleResponseError(err())).rejects.toMatchObject({ code: 'AUTH_REQUIRED' })
+    expect(ElMessage.error).toHaveBeenCalledTimes(2)
   })
 
   it('业务 400 保留 token，仅提示并 reject（不跳转）', async () => {
@@ -116,6 +205,50 @@ describe('handleResponseError', () => {
       detail: [{ loc: ['body', 'name'], msg: 'field required' }],
     })
     expect(ElMessage.error).toHaveBeenCalledWith('name: field required')
+  })
+
+  it('422（后端 REQUEST_VALIDATION_ERROR 单条与超 3 条截断）正确格式化 field/message', async () => {
+    const singleDetail = [{ field: 'path', message: 'path 必须以 / 开头', type: 'value_error' }]
+    await expect(
+      handleResponseError(
+        makeError({
+          status: 422,
+          body: {
+            code: 'REQUEST_VALIDATION_ERROR',
+            message: '请求参数校验失败',
+            detail: singleDetail,
+          },
+        }),
+      ),
+    ).rejects.toMatchObject({
+      code: 'REQUEST_VALIDATION_ERROR',
+      message: '请求参数校验失败（path: path 必须以 / 开头）',
+      detail: singleDetail,
+    })
+
+    const manyDetails = [
+      { field: 'name', message: '必填', type: 'missing' },
+      { field: 'method', message: '非法方法', type: 'literal_error' },
+      { field: 'path', message: '须以 / 开头', type: 'value_error' },
+      { field: 'operation_id', message: '必填', type: 'missing' },
+      { field: 'expected_status', message: '超出范围', type: 'less_than_equal' },
+    ]
+    await expect(
+      handleResponseError(
+        makeError({
+          status: 422,
+          body: {
+            code: 'REQUEST_VALIDATION_ERROR',
+            message: '请求参数校验失败',
+            detail: manyDetails,
+          },
+        }),
+      ),
+    ).rejects.toMatchObject({
+      code: 'REQUEST_VALIDATION_ERROR',
+      message: '请求参数校验失败（name: 必填；method: 非法方法；path: 须以 / 开头 等 5 项）',
+      detail: manyDetails,
+    })
   })
 
   it('responseType=text 返回 JSON 错误字符串时也能解析业务 code 与 detail', async () => {

@@ -75,6 +75,8 @@ const stepError = computed(() => {
   return validateStepsClient(localSteps.value) || ''
 })
 
+const firstMainIndex = computed(() => localSteps.value.findIndex((s) => s.role === 'main'))
+
 function emitState(shouldEmitModel = true): void {
   const valid = !stepError.value
   emit('validity-change', valid)
@@ -193,6 +195,18 @@ function syncJsonField(
       if (field === 'params') {
         localSteps.value[idx].params = parsed as Record<string, unknown>
       } else {
+        const entries = Object.entries(parsed as Record<string, unknown>)
+        if (entries.length > 10) {
+          cache[errKey] = 'headers 最多支持 10 个请求头'
+          emitState(false)
+          return
+        }
+        const invalidEntry = entries.find(([k, v]) => !k.trim() || typeof v !== 'string')
+        if (invalidEntry) {
+          cache[errKey] = 'headers 的键必须非空且值必须全部为字符串'
+          emitState(false)
+          return
+        }
         localSteps.value[idx].headers = parsed as Record<string, string>
       }
     }
@@ -227,6 +241,31 @@ function onExtractSourceChange(ext: ExtractItem): void {
 
 function onExtractRequiredChange(ext: ExtractItem): void {
   if (ext.required) ext.default = null
+  emitState(true)
+}
+
+function formatExtractDefault(value: unknown): string {
+  if (value === null || value === undefined) return ''
+  if (typeof value === 'string') return value
+  try {
+    return JSON.stringify(value)
+  } catch {
+    return ''
+  }
+}
+
+function parseExtractDefault(raw: string): unknown {
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  try {
+    return JSON.parse(trimmed)
+  } catch {
+    return raw
+  }
+}
+
+function onExtractDefaultInput(ext: ExtractItem, raw: string): void {
+  ext.default = parseExtractDefault(raw)
   emitState(true)
 }
 
@@ -306,7 +345,7 @@ function updateStepAssertionValid(idx: number, valid: boolean): void {
           :model-value="step.operation_id ?? ''"
           size="small"
           class="step-card__opid mono"
-          placeholder="operation_id（可选）"
+          :placeholder="idx === firstMainIndex ? 'operation_id（首主步必填）' : 'operation_id（可选）'"
           @update:model-value="(v: string) => onOperationIdInput(idx, v)"
         />
         <el-input-number
@@ -381,14 +420,19 @@ function updateStepAssertionValid(idx: number, valid: boolean): void {
             @input="emitState(true)"
           />
           <el-checkbox v-model="ext.required" size="small" @change="onExtractRequiredChange(ext)">必选</el-checkbox>
-          <el-input
-            v-model="ext.default"
-            :disabled="ext.required !== false"
-            size="small"
-            class="mono"
-            placeholder="默认值"
-            @input="emitState(true)"
-          />
+          <el-tooltip
+            content='按 JSON 字面量解析（如 123 → 数字、true → 布尔）；纯文本数字请加双引号如 "123"'
+            placement="top"
+          >
+            <el-input
+              :model-value="formatExtractDefault(ext.default)"
+              :disabled="ext.required !== false"
+              size="small"
+              class="mono"
+              placeholder='默认值（JSON 字面量；字符串数字请加引号如 "123"）'
+              @update:model-value="(v: string) => onExtractDefaultInput(ext, v)"
+            />
+          </el-tooltip>
           <el-button link type="danger" size="small" :icon="Delete" @click="removeExtract(idx, eIdx)" />
         </div>
       </div>
@@ -449,7 +493,7 @@ function updateStepAssertionValid(idx: number, valid: boolean): void {
   border: 1px solid var(--tp-line);
   border-radius: 8px;
   padding: 12px;
-  background: var(--tp-paper);
+  background: var(--tp-surface);
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -465,7 +509,7 @@ function updateStepAssertionValid(idx: number, valid: boolean): void {
 .step-card__badge {
   font-size: 12px;
   font-weight: 600;
-  color: var(--tp-accent);
+  color: var(--tp-signal);
 }
 
 .step-card__name {
@@ -491,7 +535,7 @@ function updateStepAssertionValid(idx: number, valid: boolean): void {
 
 .step-var-tag {
   background: var(--tp-pending-soft);
-  color: var(--tp-accent);
+  color: var(--tp-signal);
   padding: 1px 6px;
   border-radius: 4px;
 }

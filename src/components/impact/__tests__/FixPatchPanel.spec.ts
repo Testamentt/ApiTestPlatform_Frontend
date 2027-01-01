@@ -36,11 +36,19 @@ vi.mock('@/api/impact', () => ({
 }))
 
 const ButtonStub = defineComponent({
-  props: { disabled: Boolean },
+  props: { disabled: Boolean, loading: Boolean },
   emits: ['click'],
   setup(props, { slots, emit }) {
     return () =>
-      h('button', { disabled: props.disabled, onClick: () => emit('click') }, slots.default?.())
+      h(
+        'button',
+        {
+          disabled: props.disabled,
+          'data-loading': props.loading ? 'true' : 'false',
+          onClick: () => emit('click'),
+        },
+        slots.default?.(),
+      )
   },
 })
 
@@ -367,5 +375,108 @@ describe('FixPatchPanel 自愈补丁面板', () => {
     }
     await flushPromises()
     expect((applyChecks[10].element as HTMLInputElement).disabled).toBe(true)
+  })
+
+  it('切换分析记录或卸载时丢弃在途生成/应用响应，防止串台写状态与误弹提示', async () => {
+    let resolveGen!: (v: unknown) => void
+    mocks.generateFixPatches.mockImplementationOnce(
+      () => new Promise((r) => { resolveGen = r }),
+    )
+
+    const w = mountPanel(makeDetail({ analysis_id: 10 }))
+    await w.findAll('button').find((b) => b.text().includes('生成 AI 自愈补丁'))!.trigger('click')
+    // 请求未完成前切换到分析 #20
+    await w.setProps({ detail: makeDetail({ analysis_id: 20 }) })
+
+    resolveGen({
+      analysis_id: 10,
+      patches: [makePatch()],
+      skipped: [],
+      timed_out: true,
+      total_tokens: 10,
+      cost_estimate: 0.001,
+      ai_fix_patches: null,
+    })
+    await flushPromises()
+    expect(w.text()).not.toContain('同步生成时间预算（60s）已耗尽')
+    expect(mocks.warning).not.toHaveBeenCalled()
+    expect(w.emitted('updated')).toBeFalsy()
+
+    // 在途应用请求期间切换分析记录，同样丢弃旧响应
+    let resolveApply!: (v: unknown) => void
+    mocks.confirm.mockResolvedValue('confirm')
+    mocks.applyFixPatches.mockImplementationOnce(
+      () => new Promise((r) => { resolveApply = r }),
+    )
+    const applyCheck = w.find('.patch-card input[type="checkbox"]')
+    await applyCheck.setValue(true)
+    await w.findAll('button').find((b) => b.text().includes('应用所选补丁'))!.trigger('click')
+    await flushPromises()
+    await w.setProps({ detail: makeDetail({ analysis_id: 30 }) })
+
+    resolveApply({
+      analysis_id: 20,
+      mode: 'update_to_draft',
+      applied: [{ source_case_id: 1, target_case_id: 1, status: 'draft', mode: 'update_to_draft' }],
+      skipped: [],
+    })
+    await flushPromises()
+    expect(mocks.success).not.toHaveBeenCalled()
+    expect(w.emitted('updated')).toBeFalsy()
+  })
+
+  it('点击「重新生成跳过项」立即清空旧应用结果并防重复提交', async () => {
+    const p1 = makePatch({ case_id: 1 })
+    const p2 = makePatch({ case_id: 3, case_name: '漂移用例' })
+    mocks.confirm.mockResolvedValue('confirm')
+    mocks.applyFixPatches.mockResolvedValue({
+      analysis_id: 10,
+      mode: 'update_to_draft',
+      applied: [{ source_case_id: 1, target_case_id: 1, status: 'draft', mode: 'update_to_draft' }],
+      skipped: [{ case_id: 3, reason: '原用例在补丁生成后已被修改' }],
+    })
+    let resolveRegen!: (v: unknown) => void
+    mocks.generateFixPatches.mockImplementationOnce(
+      () => new Promise((r) => { resolveRegen = r }),
+    )
+
+    const w = mountPanel(
+      makeDetail({
+        ai_fix_patches: {
+          new_version: 'v2',
+          updated_at: '2026-12-16T00:00:00',
+          patches: [p1, p2],
+        },
+      }),
+    )
+
+    const checks = w.findAll('.patch-card input[type="checkbox"]')
+    await checks[0].setValue(true)
+    await checks[1].setValue(true)
+    await w.findAll('button').find((b) => b.text().includes('应用所选补丁'))!.trigger('click')
+    await flushPromises()
+    expect(w.text()).toContain('本次应用跳过 1 条')
+
+    const regenBtn = w.findAll('button').find((b) => b.text().includes('重新生成跳过项'))!
+    await regenBtn.trigger('click')
+    await flushPromises()
+    // 发起重新生成后，旧应用结果提示条被清空，且生成中再触发不会发出重复请求
+    expect(w.text()).not.toContain('本次应用跳过 1 条')
+    const genBtn = w.findAll('button').find((b) => b.text().includes('生成 AI 自愈补丁'))!
+    expect(genBtn.attributes('data-loading')).toBe('true')
+    await genBtn.trigger('click')
+    expect(mocks.generateFixPatches).toHaveBeenCalledTimes(1)
+
+    resolveRegen({
+      analysis_id: 10,
+      patches: [p2],
+      skipped: [],
+      timed_out: false,
+      total_tokens: 10,
+      cost_estimate: 0.001,
+      ai_fix_patches: null,
+    })
+    await flushPromises()
+    expect(w.emitted('updated')).toHaveLength(2)
   })
 })

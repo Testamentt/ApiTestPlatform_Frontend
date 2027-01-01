@@ -38,9 +38,11 @@ function handleFileChange(file: UploadFile): void {
   }
   const reader = new FileReader()
   reader.onload = () => {
+    if (unmounted) return
     docText.value = String(reader.result ?? '')
   }
   reader.onerror = () => {
+    if (unmounted) return
     ElMessage.error('文件读取失败，请重试或改用粘贴方式')
   }
   reader.readAsText(raw)
@@ -83,12 +85,14 @@ function parseDocument(): Record<string, unknown> | null {
 
 // ---- 生成任务 + 轮询（复用 polling 治理：setTimeout 防重叠 + 退避 + 后台暂停 + 时长上限） ----
 const genTask = ref<GenerationTask | null>(null)
+const pollStoppedReason = ref<'timeout' | 'errors' | 'auth' | null>(null)
 let timer: number | undefined
 let pollingTaskId: number | undefined
 let pollSession = 0
 let sessionStart: number | undefined
 let pausedAt: number | undefined
 let errorStreak = 0
+let unmounted = false
 
 const summary = computed<GenerateSummary>(
   () => (genTask.value?.result_summary as GenerateSummary | null) ?? {},
@@ -113,7 +117,7 @@ function stopPolling(): void {
 }
 
 function scheduleNextPoll(taskId: number, session: number): void {
-  if (session !== pollSession || pollingTaskId !== taskId) return
+  if (unmounted || session !== pollSession || pollingTaskId !== taskId) return
   if (sessionStart === undefined) sessionStart = Date.now()
   const decision = shouldKeepPolling({
     hasActive: true,
@@ -124,6 +128,7 @@ function scheduleNextPoll(taskId: number, session: number): void {
     maxErrors: POLL_MAX_CONSECUTIVE_ERRORS,
   })
   if (decision.keep) {
+    pollStoppedReason.value = null
     clearTimer()
     timer = window.setTimeout(() => {
       timer = undefined
@@ -138,8 +143,10 @@ function scheduleNextPoll(taskId: number, session: number): void {
   }
   stopPolling()
   if (decision.reason === 'timeout') {
+    pollStoppedReason.value = 'timeout'
     ElMessage.warning(`生成轮询已超过 ${POLL_MAX_DURATION_MS / 60_000} 分钟，请点「刷新进度」继续观察`)
   } else {
+    pollStoppedReason.value = 'errors'
     ElMessage.error(`连续 ${POLL_MAX_CONSECUTIVE_ERRORS} 次获取任务状态失败，已停止轮询（可点「刷新进度」恢复）`)
   }
 }
@@ -187,23 +194,25 @@ function notifyTerminal(task: GenerationTask): void {
 }
 
 async function pollOnce(taskId: number, session: number): Promise<void> {
-  if (session !== pollSession || pollingTaskId !== taskId) return
+  if (unmounted || session !== pollSession || pollingTaskId !== taskId) return
   try {
     const task = await getGeneration(taskId)
-    if (session !== pollSession || pollingTaskId !== taskId) return
+    if (unmounted || session !== pollSession || pollingTaskId !== taskId) return
     errorStreak = 0
     genTask.value = task
     if (task.status === 'success' || task.status === 'failed') {
       stopPolling()
+      pollStoppedReason.value = null
       notifyTerminal(task)
       return
     }
     scheduleNextPoll(taskId, session)
   } catch (error) {
-    if (session !== pollSession || pollingTaskId !== taskId) return
+    if (unmounted || session !== pollSession || pollingTaskId !== taskId) return
     const code = (error as { code?: string }).code
     if (code === 'AUTH_REQUIRED' || code === 'AUTH_INVALID') {
       stopPolling()
+      pollStoppedReason.value = 'auth'
       return
     }
     errorStreak += 1
@@ -211,17 +220,23 @@ async function pollOnce(taskId: number, session: number): Promise<void> {
   }
 }
 
-function startPolling(taskId: number): void {
+function startPolling(taskId: number, options: { immediate?: boolean } = {}): void {
+  if (unmounted) return
   stopPolling()
+  pollStoppedReason.value = null
   pollingTaskId = taskId
   sessionStart = Date.now()
   pausedAt = undefined
   errorStreak = 0
-  scheduleNextPoll(taskId, pollSession)
+  if (options.immediate) {
+    void pollOnce(taskId, pollSession)
+  } else {
+    scheduleNextPoll(taskId, pollSession)
+  }
 }
 
 function onVisibilityChange(): void {
-  if (pollingTaskId === undefined) return
+  if (unmounted || pollingTaskId === undefined) return
   if (document.hidden) {
     clearTimer()
     if (pausedAt === undefined) pausedAt = Date.now()
@@ -236,15 +251,18 @@ function onVisibilityChange(): void {
 
 function resetGeneration(): void {
   stopPolling()
+  pollStoppedReason.value = null
   genTask.value = null
 }
 
-/** why：停表后（或刷新页面后）必须能手动恢复观察，否则任务在跑也无从得知 */
+/** why：停表后（或刷新页面后）必须能手动恢复观察，且点击即刻发起一次查询而非干等下个间隔 */
 function resumePolling(): void {
-  if (genTask.value) startPolling(genTask.value.id)
+  if (unmounted || !genTask.value) return
+  startPolling(genTask.value.id, { immediate: true })
 }
 
 async function submitGenerate(): Promise<void> {
+  if (unmounted) return
   const doc = parseDocument()
   if (!doc) return
   submitting.value = true
@@ -258,6 +276,8 @@ async function submitGenerate(): Promise<void> {
       operation_ids: ids.length ? ids : null,
       force_full: forceFull.value,
     })
+    if (unmounted) return
+    pollStoppedReason.value = null
     genTask.value = task
     if (task.status === 'success' || task.status === 'failed') {
       stopPolling()
@@ -269,7 +289,7 @@ async function submitGenerate(): Promise<void> {
   } catch {
     // why：拦截器已提示（如无未覆盖用例 422 / 畸形文档）
   } finally {
-    submitting.value = false
+    if (!unmounted) submitting.value = false
   }
 }
 
@@ -278,18 +298,21 @@ const draftCases = ref<TestCase[]>([])
 const draftLoading = ref(false)
 
 async function loadDrafts(): Promise<void> {
+  if (unmounted) return
   draftLoading.value = true
   try {
     const page = await listCases({ status: 'draft', page_size: 50 })
+    if (unmounted) return
     draftCases.value = page.items
   } catch {
-    draftCases.value = []
+    if (!unmounted) draftCases.value = []
   } finally {
-    draftLoading.value = false
+    if (!unmounted) draftLoading.value = false
   }
 }
 
 async function onConfirmDraft(row: TestCase): Promise<void> {
+  if (unmounted) return
   try {
     const { value } = await ElMessageBox.prompt('输入审核人（reviewer）', `确认激活用例 #${row.id}`, {
       confirmButtonText: '确认激活',
@@ -297,7 +320,9 @@ async function onConfirmDraft(row: TestCase): Promise<void> {
       inputPattern: /\S+/,
       inputErrorMessage: '审核人不能为空',
     })
+    if (unmounted) return
     await confirmCase(row.id, value.trim())
+    if (unmounted) return
     ElMessage.success(`用例 #${row.id} 已激活`)
     await loadDrafts()
   } catch {
@@ -313,6 +338,7 @@ onMounted(() => {
   void loadDrafts()
 })
 onBeforeUnmount(() => {
+  unmounted = true
   document.removeEventListener('visibilitychange', onVisibilityChange)
   stopPolling()
 })
@@ -456,9 +482,24 @@ onBeforeUnmount(() => {
             />
           </template>
 
-          <div v-if="genTask.status === 'running' || genTask.status === 'pending'" class="gen-progress__wait">
-            <span class="gen-progress__pulse" />
-            {{ genTask.status === 'pending' ? '排队中…' : 'LLM 生成中（约 30-60s）…' }}
+          <div
+            v-if="genTask.status === 'running' || genTask.status === 'pending'"
+            class="gen-progress__wait"
+            :class="{ 'is-stopped': pollStoppedReason !== null }"
+          >
+            <span v-if="!pollStoppedReason" class="gen-progress__pulse" />
+            <template v-if="pollStoppedReason === 'timeout'">
+              自动刷新已停止（轮询超时），请点「刷新进度」继续观察
+            </template>
+            <template v-else-if="pollStoppedReason === 'errors'">
+              自动刷新已停止（连续获取状态失败），请点「刷新进度」恢复
+            </template>
+            <template v-else-if="pollStoppedReason === 'auth'">
+              鉴权已失效，自动刷新已停止
+            </template>
+            <template v-else>
+              {{ genTask.status === 'pending' ? '排队中…' : 'LLM 生成中（约 30-60s）…' }}
+            </template>
             <el-button link type="primary" size="small" @click="resumePolling">刷新进度</el-button>
           </div>
         </template>
@@ -631,6 +672,10 @@ onBeforeUnmount(() => {
   margin-top: 14px;
   font-size: 13px;
   color: var(--tp-running);
+
+  &.is-stopped {
+    color: var(--tp-ink-500);
+  }
 }
 
 .gen-progress__pulse {

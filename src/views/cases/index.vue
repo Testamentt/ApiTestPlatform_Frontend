@@ -112,7 +112,8 @@ function caseTypeTag(value: string): 'success' | 'info' | 'warning' | 'danger' {
 
 let loadCasesSeq = 0
 
-async function loadCases(): Promise<void> {
+async function loadCases(options: { allowClamp?: boolean } = {}): Promise<void> {
+  const allowClamp = options.allowClamp ?? true
   const seq = ++loadCasesSeq
   loading.value = true
   try {
@@ -123,6 +124,15 @@ async function loadCases(): Promise<void> {
     if (filter.keyword.trim()) query.keyword = filter.keyword.trim()
     const page = await listCases(query)
     if (seq !== loadCasesSeq) return
+    // why：删光尾页条目后留在空页会误导用户以为无数据，收敛回最大有效页并重拉一次
+    if (allowClamp && page.items.length === 0 && filter.page > 1 && page.total > 0) {
+      const clampedPage = Math.max(1, Math.ceil(page.total / filter.page_size))
+      if (clampedPage !== filter.page) {
+        filter.page = clampedPage
+        await loadCases({ allowClamp: false })
+        return
+      }
+    }
     rows.value = page.items
     total.value = page.total
   } catch {

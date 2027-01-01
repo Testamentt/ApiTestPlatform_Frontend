@@ -8,6 +8,7 @@ import {
   parseAssertionJsonText,
   parseAssertionValue,
   validateAssertionPath,
+  validateAssertionRule,
 } from '@/utils/assertions'
 
 describe('assertions 纯函数工具', () => {
@@ -75,5 +76,47 @@ describe('assertions 纯函数工具', () => {
     expect(parseAssertionJsonText('[{"path":"data.name","op":"regex","value":"[unclosed"}]').ok).toBe(false)
     expect(parseAssertionJsonText('[{"path":"$","op":"schema","value":{"$ref":"#/x"}}]').ok).toBe(false)
     expect(parseAssertionJsonText('[{"path":"$","op":"schema","value":{"type":"object","patternProperties":{}}}]').ok).toBe(false)
+  })
+
+  it('严格校验 schema 字段类型约束与数值断言有限性', () => {
+    expect(validateAssertionRule('$', 'schema', { type: 'date' })).toContain('schema.type')
+    expect(validateAssertionRule('$', 'schema', { properties: [] })).toContain('schema.properties')
+    expect(validateAssertionRule('$', 'schema', { properties: 'bad' })).toContain('schema.properties')
+    expect(validateAssertionRule('$', 'schema', { properties: null })).toContain('schema.properties')
+    expect(validateAssertionRule('$', 'schema', { required: [123] })).toContain('schema.required')
+    expect(validateAssertionRule('$', 'schema', { required: 'id' })).toContain('schema.required')
+    expect(validateAssertionRule('$', 'schema', { enum: [] })).toContain('schema.enum')
+    expect(validateAssertionRule('$', 'schema', { enum: 'ok' })).toContain('schema.enum')
+    expect(validateAssertionRule('$', 'schema', { minimum: Number.NaN })).toContain('schema.minimum')
+    expect(validateAssertionRule('$', 'schema', { maximum: Number.POSITIVE_INFINITY })).toContain(
+      'schema.maximum',
+    )
+    expect(validateAssertionRule('$', 'schema', { minLength: -1 })).toContain('schema.minLength')
+    expect(validateAssertionRule('$', 'schema', { maxLength: 1.5 })).toContain('schema.maxLength')
+    expect(validateAssertionRule('$', 'schema', { nullable: 'true' })).toContain('schema.nullable')
+    expect(validateAssertionRule('$', 'schema', { additionalProperties: 'no' })).toContain(
+      'schema.additionalProperties',
+    )
+
+    // 合法完整 schema 通过
+    expect(
+      validateAssertionRule('$', 'schema', {
+        type: 'object',
+        nullable: false,
+        additionalProperties: false,
+        required: ['id', 'tags'],
+        properties: {
+          id: { type: 'integer', minimum: 1, maximum: 999 },
+          name: { type: 'string', minLength: 0, maxLength: 32, enum: ['a', 'b'] },
+          tags: { type: 'array', items: { type: 'string' } },
+        },
+      }),
+    ).toBeNull()
+
+    // 数值断言拒绝 NaN / Infinity
+    expect(validateAssertionRule('elapsed_ms', 'lt', Number.NaN)).toContain('有限数字')
+    expect(validateAssertionRule('data.price', 'ge', Number.POSITIVE_INFINITY)).toContain('有限数字')
+    expect(validateAssertionRule('data.price', 'eq', Number.NaN)).toContain('NaN')
+    expect(validateAssertionRule('data.price', 'ne', Number.NEGATIVE_INFINITY)).toContain('Infinity')
   })
 })

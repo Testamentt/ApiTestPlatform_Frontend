@@ -101,9 +101,10 @@ function emitFormRows(): void {
 }
 
 function insertVarToken(row: EditableAssertionRow, varName: string): void {
+  const wasNull = row.kind === 'null'
   row.kind = 'string'
   const token = `{{${varName}}}`
-  row.rawValue = row.rawValue.trim() ? `${row.rawValue}${token}` : token
+  row.rawValue = wasNull || !row.rawValue.trim() ? token : `${row.rawValue}${token}`
   emitFormRows()
 }
 
@@ -411,12 +412,12 @@ function switchMode(nextMode: 'form' | 'json'): void {
   border-radius: 4px;
   padding: 2px 6px;
   font-size: 11px;
-  color: var(--tp-ink-600);
+  color: var(--tp-ink-500);
   cursor: pointer;
 
   &:hover {
-    border-color: var(--tp-accent);
-    color: var(--tp-accent);
+    border-color: var(--tp-signal);
+    color: var(--tp-signal);
   }
 }
 
@@ -481,9 +482,9 @@ function switchMode(nextMode: 'form' | 'json'): void {
 }
 
 .var-chip {
-  border: 1px dashed var(--tp-accent);
-  background: var(--tp-paper);
-  color: var(--tp-accent);
+  border: 1px dashed var(--tp-signal);
+  background: var(--tp-surface);
+  color: var(--tp-signal);
   border-radius: 4px;
   padding: 1px 6px;
   font-size: 11px;

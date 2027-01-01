@@ -6,7 +6,7 @@ import { ElMessage } from 'element-plus'
 import { listCases } from '@/api/cases'
 import { listTasks } from '@/api/tasks'
 import { useHealthStore } from '@/stores/health'
-import { useUserStore } from '@/stores/user'
+import { isValidApiToken, normalizeApiToken, useUserStore } from '@/stores/user'
 import StatusTag from '@/components/common/StatusTag.vue'
 import { formatTime, truncate } from '@/utils/format'
 import type { Task, TaskStatus } from '@/types'
@@ -26,6 +26,7 @@ const recentTasks = ref<Task[]>([])
 const taskDist = ref<Record<TaskStatus, number>>({ pending: 0, running: 0, success: 0, failed: 0 })
 const health = computed(() => healthStore.health)
 const loading = ref(false)
+let loadSeq = 0
 
 const stages = computed(() => [
   { key: 'draft', label: '生成', sub: '草稿用例', count: draftCount.value, color: 'gray' },
@@ -50,6 +51,7 @@ function distPercent(count: number): string {
 
 async function loadStats(): Promise<void> {
   if (!userStore.token) return
+  const seq = ++loadSeq
   loading.value = true
   try {
     // why：统计口径按 status 分别取 total——原先 page_size=100 拉全量会被截断，
@@ -64,6 +66,7 @@ async function loadStats(): Promise<void> {
         listTasks({ status: 'failed', page_size: 1 }),
         listTasks({ page_size: 5 }),
       ])
+    if (seq !== loadSeq || !userStore.token) return
     draftCount.value = draftPage.total
     activeCount.value = activePage.total
     totalCount.value =
@@ -79,7 +82,7 @@ async function loadStats(): Promise<void> {
   } catch {
     // why：错误已由 axios 拦截器统一提示（toast + 401 清 token 跳转），此处静默防重复打扰
   } finally {
-    loading.value = false
+    if (seq === loadSeq) loading.value = false
   }
 }
 
@@ -93,6 +96,8 @@ watch(
 )
 
 function resetStats(): void {
+  loadSeq += 1
+  loading.value = false
   draftCount.value = 0
   activeCount.value = 0
   totalCount.value = 0
@@ -105,9 +110,13 @@ function resetStats(): void {
 const tokenInput = ref('')
 
 function submitToken(): void {
-  const value = tokenInput.value.trim()
+  const value = normalizeApiToken(tokenInput.value)
   if (!value) {
     ElMessage.warning('令牌不能为空')
+    return
+  }
+  if (!isValidApiToken(value)) {
+    ElMessage.warning('令牌仅支持可见 ASCII 字符，请勿包含空格、换行或中文字符')
     return
   }
   userStore.setToken(value)
@@ -273,10 +282,17 @@ onMounted(() => {
                 <span class="health-row__name">Worker</span>
                 <span
                   class="health-row__dot"
-                  :class="health?.worker === 'up' || health?.worker === 'skipped' ? 'is-ok' : 'is-down'"
+                  :class="
+                    health?.worker === 'up' ||
+                    health?.worker === 'busy' ||
+                    health?.worker === 'skipped'
+                      ? 'is-ok'
+                      : 'is-down'
+                  "
                 />
                 <span class="health-row__text">
-                  {{ health?.worker ?? '未知' }}{{ health?.queue_depth != null ? `（积压 ${health.queue_depth}）` : '' }}
+                  {{ health?.worker === 'busy' ? 'busy（执行中）' : (health?.worker ?? '未知')
+                  }}{{ health?.queue_depth != null ? `（积压 ${health.queue_depth}）` : '' }}
                 </span>
               </div>
             </div>

@@ -5,7 +5,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { DataAnalysis, Document, Key, MagicStick, Odometer, SetUp, Tickets } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 import { useHealthStore } from '@/stores/health'
-import { useUserStore } from '@/stores/user'
+import { isValidApiToken, normalizeApiToken, useUserStore } from '@/stores/user'
 
 interface NavItem {
   path: string
@@ -46,7 +46,7 @@ onBeforeUnmount(() => {
   healthStore.stopPolling()
 })
 
-// ---- 令牌配置弹窗（MVP 无登录页，令牌即唯一凭证） ----
+// ---- 令牌配置弹窗（无独立登录页，Bearer 令牌即唯一凭证） ----
 const tokenDialogVisible = ref(false)
 const tokenDraft = ref('')
 
@@ -56,9 +56,13 @@ function openTokenDialog(): void {
 }
 
 function saveToken(): void {
-  const value = tokenDraft.value.trim()
+  const value = normalizeApiToken(tokenDraft.value)
   if (!value) {
     ElMessage.warning('令牌不能为空')
+    return
+  }
+  if (!isValidApiToken(value)) {
+    ElMessage.warning('令牌仅支持可见 ASCII 字符，不能包含空格、换行或中文')
     return
   }
   userStore.setToken(value)
@@ -131,7 +135,11 @@ function openApiDocs(): void {
             <span class="health-strip__label">Worker</span>
             <span
               class="health-strip__dot"
-              :class="health.worker === 'up' || health.worker === 'skipped' ? 'is-ok' : 'is-down'"
+              :class="
+                health.worker === 'up' || health.worker === 'busy' || health.worker === 'skipped'
+                  ? 'is-ok'
+                  : 'is-down'
+              "
             />
           </div>
 

@@ -143,4 +143,57 @@ describe('dashboard 统计口径', () => {
     expect(wrapper.text()).toContain('down')
     expect(wrapper.text()).toContain('积压 4')
   })
+
+  it('含空格、换行或非 ASCII 字符的令牌被拦截，不写入 store', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+    const { useUserStore } = await import('@/stores/user')
+    const store = useUserStore()
+    const vm = wrapper.vm as unknown as { tokenInput: string; submitToken: () => void }
+
+    for (const badToken of ['bad token', 'line1\nline2', '中文token']) {
+      vm.tokenInput = badToken
+      vm.submitToken()
+      expect(store.token).toBe('')
+    }
+    expect(mocks.warning).toHaveBeenCalledTimes(3)
+  })
+
+  it('loadStats 具备序号与清令牌竞态保护：旧慢请求与登出后返回不污染统计', async () => {
+    let resolveSlowDraft!: (v: ReturnType<typeof page>) => void
+    let callIdx = 0
+    mocks.listCases.mockImplementation((params: { status?: string }) => {
+      callIdx += 1
+      if (callIdx === 1 && params.status === 'draft') {
+        return new Promise((r) => { resolveSlowDraft = r })
+      }
+      return Promise.resolve(page([], params.status === 'draft' ? 99 : 5))
+    })
+
+    const wrapper = mountView()
+    const { useUserStore } = await import('@/stores/user')
+    const store = useUserStore()
+    store.setToken('tok-1')
+    await flushPromises()
+
+    const vm = wrapper.vm as unknown as { loadStats: () => Promise<void>; draftCount: number }
+    // 第二次快速刷新先返回 99
+    await vm.loadStats()
+    expect(vm.draftCount).toBe(99)
+
+    // 第一次慢请求后返回 7，不得把 99 覆盖回旧值
+    resolveSlowDraft(page([], 7))
+    await flushPromises()
+    expect(vm.draftCount).toBe(99)
+
+    // 清空令牌期间的在途请求不得回写统计
+    let resolveLogoutDraft!: (v: ReturnType<typeof page>) => void
+    mocks.listCases.mockImplementationOnce(() => new Promise((r) => { resolveLogoutDraft = r }))
+    const pending = vm.loadStats()
+    store.clearToken()
+    resolveLogoutDraft(page([], 88))
+    await pending
+    await flushPromises()
+    expect(vm.draftCount).toBe(0)
+  })
 })

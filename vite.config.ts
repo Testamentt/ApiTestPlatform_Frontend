@@ -7,7 +7,7 @@ import { defineConfig } from 'vitest/config'
 import { loadEnv } from 'vite'
 import vue from '@vitejs/plugin-vue'
 
-// why：dev 走 Vite 代理把 /api 与 /docs 转发到后端。后端 CORS 白名单默认为空（不发 CORS 头），
+// why：dev 走 Vite 代理把 /api、/docs 与 /openapi.json 转发到后端。后端 CORS 白名单默认为空（不发 CORS 头），
 // 同源代理规避跨域。报告不再走 /static（后端已摘除无鉴权静态面），
 // 改为带 Authorization 取 /api/v1/tasks/{id}/report 后本地 blob 打开。
 export default defineConfig(({ command, mode }) => {
@@ -17,7 +17,8 @@ export default defineConfig(({ command, mode }) => {
   // （本仓 AppLayout / dashboard 的说明文字就写着同一个串），所以必须在源头拦：
   // 只要构建期看到这个变量就直接失败，让「写进 .env」这件事无法悄悄生效。
   if (command === 'build' || mode === 'production') {
-    const env = loadEnv(mode, process.cwd(), 'VITE_')
+    const envDir = fileURLToPath(new URL('.', import.meta.url))
+    const env = loadEnv(mode, envDir, 'VITE_')
     if (env.VITE_API_TOKEN) {
       throw new Error(
         '检测到 VITE_API_TOKEN 被注入构建。token 只允许运行时输入（顶栏「令牌」），' +
@@ -38,12 +39,13 @@ export default defineConfig(({ command, mode }) => {
       proxy: {
         '/api': { target: 'http://127.0.0.1:8000', changeOrigin: true },
         '/docs': { target: 'http://127.0.0.1:8000', changeOrigin: true },
+        '/openapi.json': { target: 'http://127.0.0.1:8000', changeOrigin: true },
       },
     },
     build: {
       rollupOptions: {
         output: {
-          // why：Element Plus 全量引入体积大，拆独立 chunk 走浏览器并行加载（MVP 不配按需插件）
+          // why：Element Plus 全量引入体积大，拆独立 chunk 走浏览器并行加载
           manualChunks: {
             'element-plus': ['element-plus', '@element-plus/icons-vue'],
           },

@@ -80,4 +80,54 @@ describe('useHealthStore（共享健康检查与单一定时器）', () => {
     await vi.advanceTimersByTimeAsync(60_000)
     expect(getHealthMock).toHaveBeenCalledTimes(3)
   })
+
+  it('轮询激活期间切回可见标签页时立即刷新，停止轮询后移除监听', async () => {
+    getHealthMock.mockResolvedValue({ status: 'ok', db: 'up', redis: 'up', worker: 'up', queue_depth: 0 })
+    const store = useHealthStore()
+
+    store.startPolling()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(getHealthMock).toHaveBeenCalledTimes(1)
+
+    setDocumentHidden(true)
+    document.dispatchEvent(new Event('visibilitychange'))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(getHealthMock).toHaveBeenCalledTimes(1)
+
+    setDocumentHidden(false)
+    document.dispatchEvent(new Event('visibilitychange'))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(getHealthMock).toHaveBeenCalledTimes(2)
+
+    store.stopPolling()
+    document.dispatchEvent(new Event('visibilitychange'))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(getHealthMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('不同 Pinia 实例之间隔离定时器、订阅计数与并发锁', async () => {
+    getHealthMock.mockResolvedValue({ status: 'ok', db: 'up', redis: 'up' })
+    const p1 = createPinia()
+    const p2 = createPinia()
+    const s1 = useHealthStore(p1)
+    const s2 = useHealthStore(p2)
+
+    s1.startPolling()
+    await Promise.resolve()
+    expect(getHealthMock).toHaveBeenCalledTimes(1)
+
+    // 第二个实例独立启动，不受第一个实例已存在定时器影响
+    s2.startPolling()
+    await Promise.resolve()
+    expect(getHealthMock).toHaveBeenCalledTimes(2)
+
+    // 停止第一个实例不影响第二个实例继续轮询
+    s1.stopPolling()
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(getHealthMock).toHaveBeenCalledTimes(3)
+
+    s2.stopPolling()
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(getHealthMock).toHaveBeenCalledTimes(3)
+  })
 })

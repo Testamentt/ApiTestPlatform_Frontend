@@ -14,10 +14,12 @@ const mocks = vi.hoisted(() => ({
   createTask: vi.fn(),
   cancelTask: vi.fn(),
   retryTask: vi.fn(),
+  rerunTask: vi.fn(),
   listCases: vi.fn(),
   warning: vi.fn(),
   success: vi.fn(),
   info: vi.fn(),
+  error: vi.fn(),
   confirm: vi.fn(),
 }))
 
@@ -30,7 +32,7 @@ vi.mock('element-plus', () => ({
     warning: mocks.warning,
     success: mocks.success,
     info: mocks.info,
-    error: vi.fn(),
+    error: mocks.error,
   },
   ElMessageBox: { confirm: mocks.confirm },
 }))
@@ -46,7 +48,7 @@ vi.mock('@/api/tasks', () => ({
   createTask: mocks.createTask,
   cancelTask: mocks.cancelTask,
   retryTask: mocks.retryTask,
-  rerunTask: vi.fn(),
+  rerunTask: mocks.rerunTask,
 }))
 
 vi.mock('@/api/cases', () => ({ listCases: mocks.listCases }))
@@ -310,6 +312,10 @@ describe('任务列表轮询接线', () => {
 
       vm.viewReport(failedTask)
       await flushPromises()
+      expect(mocks.apiGet).toHaveBeenCalledWith(
+        expect.stringContaining('/api/v1/tasks/12/report'),
+        { baseURL: '', responseType: 'text' },
+      )
       const iframe = view.find('iframe')
       expect(iframe.exists()).toBe(true)
       expect(iframe.attributes('sandbox')).toBe('')
@@ -327,5 +333,148 @@ describe('任务列表轮询接线', () => {
       Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: origCreate })
       Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: origRevoke })
     }
+  })
+
+  it('resolveReportUrl 拦截协议相对路径、反斜杠、非 http(s) 与跨源链接', async () => {
+    mocks.listTasks.mockResolvedValue(pageOf([]))
+    mountView()
+    await flushPromises()
+    const vm = wrapper!.vm as unknown as { viewReport: (t: Task) => void }
+
+    const maliciousLinks = [
+      '//evil.example/report.html',
+      '/\\evil.example/report.html',
+      'https://evil.example\\@localhost/report',
+      'javascript:alert(1)',
+      'data:text/html,<script>alert(1)</script>',
+      'https://evil.example/api/v1/tasks/1/report',
+    ]
+    for (const link of maliciousLinks) {
+      const t = makeTask('success', 20)
+      t.report_link = link
+      vm.viewReport(t)
+    }
+    await flushPromises()
+    expect(mocks.apiGet).not.toHaveBeenCalled()
+    expect(mocks.error).toHaveBeenCalledTimes(maliciousLinks.length)
+  })
+
+  it('viewReport 具备序号与卸载保护：慢旧响应不覆盖新报告且卸载后不弹窗', async () => {
+    mocks.listTasks.mockResolvedValue(pageOf([]))
+    let resolveFirst!: (html: string) => void
+    let resolveSecond!: (html: string) => void
+    mocks.apiGet
+      .mockImplementationOnce(() => new Promise<string>((r) => { resolveFirst = r }))
+      .mockImplementationOnce(() => new Promise<string>((r) => { resolveSecond = r }))
+
+    const view = mountView()
+    await flushPromises()
+    const vm = wrapper!.vm as unknown as {
+      viewReport: (t: Task) => void
+      reportTaskId: number | null
+      reportHtml: string
+      reportVisible: boolean
+    }
+    const t1 = { ...makeTask('success', 1), report_link: '/api/v1/tasks/1/report' }
+    const t2 = { ...makeTask('success', 2), report_link: '/api/v1/tasks/2/report' }
+
+    vm.viewReport(t1)
+    vm.viewReport(t2)
+    resolveSecond('<html>report-2</html>')
+    await flushPromises()
+    expect(vm.reportTaskId).toBe(2)
+    expect(vm.reportHtml).toBe('<html>report-2</html>')
+
+    // 较慢的旧报告后返回，不得覆盖新报告
+    resolveFirst('<html>report-1</html>')
+    await flushPromises()
+    expect(vm.reportTaskId).toBe(2)
+    expect(vm.reportHtml).toBe('<html>report-2</html>')
+
+    // 卸载后在途请求返回，不得改写弹窗状态
+    let resolveThird!: (html: string) => void
+    mocks.apiGet.mockImplementationOnce(() => new Promise<string>((r) => { resolveThird = r }))
+    vm.reportVisible = false
+    vm.viewReport(t1)
+    view.unmount()
+    wrapper = undefined
+    resolveThird('<html>late</html>')
+    await flushPromises()
+    expect(vm.reportVisible).toBe(false)
+  })
+
+  it('离页高亮活跃任务在抽屉中持续轮询至终态，加载失败时展示明确兜底文案', async () => {
+    mocks.routeQuery = { highlight: '99' }
+    const doneOnPage = makeTask('success', 1)
+    const offPageRunning = makeTask('running', 99)
+    const offPageDone = makeTask('success', 99)
+    mocks.listTasks.mockResolvedValue(pageOf([doneOnPage]))
+    mocks.getTaskResults
+      .mockResolvedValueOnce({ task: offPageRunning, results: [] })
+      .mockResolvedValueOnce({ task: offPageDone, results: [] })
+
+    const view = mountView()
+    await flushPromises()
+    expect(view.find('.filters__hint').exists()).toBe(false)
+
+    // 打开离页运行中任务抽屉，应接管轮询
+    await view.find('.filters__highlight el-button-stub').trigger('click')
+    await flushPromises()
+    expect(mocks.getTaskResults).toHaveBeenCalledTimes(1)
+    expect(view.find('.filters__hint').text()).toContain('有任务执行中')
+
+    // 下一次轮询刷新后转为终态并停止轮询
+    await vi.advanceTimersByTimeAsync(2000)
+    await flushPromises()
+    expect(mocks.getTaskResults).toHaveBeenCalledTimes(2)
+    expect(view.find('.filters__hint').exists()).toBe(false)
+
+    // 加载失败时抽屉不留白，给出明确提示
+    mocks.getTaskResults.mockRejectedValueOnce(new Error('not found'))
+    const vm = wrapper!.vm as unknown as {
+      highlightedTaskId: number | null
+      inspectHighlighted: () => void
+    }
+    vm.highlightedTaskId = 404
+    vm.inspectHighlighted()
+    await flushPromises()
+    expect(view.find('.drawer-body').exists()).toBe(true)
+    expect(view.find('.drawer-empty-error').text()).toContain('未能加载任务结果')
+  })
+
+  it('创建、重试、重跑任务时重置不兼容的 status 筛选条件，防止新活跃任务被隐藏', async () => {
+    const failedTask = makeTask('failed', 10)
+    const successTask = makeTask('success', 11)
+    const createdTask = makeTask('pending', 12)
+    const rerunFresh = makeTask('pending', 13)
+    mocks.listTasks.mockResolvedValue(pageOf([failedTask]))
+    mocks.retryTask.mockResolvedValue(makeTask('pending', 10))
+    mocks.rerunTask.mockResolvedValue(rerunFresh)
+    mocks.createTask.mockResolvedValue(createdTask)
+    mocks.getTaskResults.mockResolvedValue({ task: createdTask, results: [] })
+
+    mountView()
+    await flushPromises()
+
+    const vm = wrapper!.vm as unknown as {
+      filter: { page: number; page_size: number; status: '' | Task['status'] }
+      selectedCaseIds: number[]
+      submitCreate: () => Promise<void>
+      onRetry: (row: Task) => Promise<void>
+      onRerun: (row: Task) => Promise<void>
+    }
+
+    vm.filter.status = 'failed'
+    await vm.onRetry(failedTask)
+    expect(vm.filter.status).toBe('')
+
+    vm.filter.status = 'success'
+    await vm.onRerun(successTask)
+    expect(vm.filter.status).toBe('')
+
+    vm.filter.status = 'failed'
+    vm.selectedCaseIds = [1]
+    await vm.submitCreate()
+    expect(vm.filter.status).toBe('')
   })
 })
