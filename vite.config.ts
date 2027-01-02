@@ -81,10 +81,11 @@ export default defineConfig(({ command, mode }) => {
         // 73.31%（此前 48.37%，两页零覆盖），先设 70% 锁住「不许倒退」，随补测试继续上调。
         // functions 偏低（52.84%）是因为 .vue 里的模板分支函数难以在 jsdom 全量触达，
         // 故单独设 50 而不是跟着 lines 走——一刀切会把有意义的分层信号抹平。
+        // Batch A 补齐前端短板后实测 Lines ≥ 88%、Funcs ≥ 68%，同步抬升硬门禁锁住不倒退。
         thresholds: {
-          lines: 70,
-          statements: 70,
-          functions: 50,
+          lines: 80,
+          statements: 80,
+          functions: 60,
         },
       },
     },

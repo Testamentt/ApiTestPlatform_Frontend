@@ -16,7 +16,7 @@
 </div>
 
 > 定位：前端仓库唯一入口，覆盖页面功能、技术栈、启动与门禁、容器化部署及与后端的接口契约。
-> 事实源：`package.json`、`src/`、`vite.config.ts`、`Dockerfile`、`deploy/nginx.conf` ｜ 最后核对：2026-12-16
+> 事实源：`package.json`、`src/`、`vite.config.ts`、`Dockerfile`、`deploy/nginx.conf` ｜ 最后核对：2027-01-02
 
 ## 1. 项目概览
 
@@ -34,9 +34,9 @@ Vue 3 + TypeScript + Vite + Element Plus + Pinia 构建的接口测试平台前�
 
 关键工程治理：
 
-- **凭证隔离**：令牌仅支持运行时在界面输入并存于 `localStorage`。`vite.config.ts` 在生产构建期显式断言拦截 `VITE_API_TOKEN`，避免凭证被静态打入 `dist/` 产物。
-- **轮询与共享健康治理**：`src/stores/health.ts` 合并并发探活并用单定时器在后台暂停刷新；`src/utils/polling.ts` 封装列表/生成任务退避策略（基准 2 s、页面不可见时暂停且不计入会话时长、连续失败指数退避、连续 5 次停止、单会话上限 30 min）。
-- **质量门禁**：共 19 个测试文件、113 个单测（Vitest + `@vue/test-utils` + jsdom）；覆盖率门槛由 `vite.config.ts` 强制（lines / statements ≥ 70%，functions ≥ 50%，实测 lines 79.25% / funcs 53.49%）；CI 串联执行编码检查、JUnit 报告产出、覆盖率校验与 `vue-tsc` 构建。
+- **凭证隔离**：令牌仅支持运行时在界面输入并存于 `localStorage`（输入自动剥离可选 `Bearer ` 前缀并校验可见 ASCII 字符，防止非 ASCII/零宽字符引发请求头异常）。`vite.config.ts` 在生产构建期显式断言拦截 `VITE_API_TOKEN`，避免凭证被静态打入 `dist/` 产物。
+- **轮询与共享健康治理**：`src/stores/health.ts` 按 Pinia 实例隔离定时器、在后台暂停并切回刷新（支持 `worker="busy"` 运行态展示）；`src/utils/polling.ts` 封装列表/生成任务退避策略（基准 2 s、页面不可见时暂停且不计入会话时长、连续失败指数退避、连续 5 次停止、单会话上限 30 min）。
+- **质量门禁**：共 24 个测试文件、176 个单测（Vitest + `@vue/test-utils` + jsdom）；覆盖率门槛由 `vite.config.ts` 强制（lines / statements ≥ 80%，functions ≥ 60%，实测 lines 90.16% / funcs 68.87%）；CI 串联执行编码检查、JUnit 报告产出、覆盖率校验与 `vue-tsc` 构建。
 
 ## 3. 技术栈
 
@@ -57,10 +57,10 @@ Vue 3 + TypeScript + Vite + Element Plus + Pinia 构建的接口测试平台前�
 pnpm install
 pnpm dev               # 本地开发 http://localhost:5173（/api、/docs 代理到后端 8000）
 pnpm run check:encoding # 编码门禁（UTF-8 无 BOM + 首行声明 + 无乱码）
-pnpm test              # 运行 19 文件 / 113 条单元测试
+pnpm test              # 运行 24 文件 / 176 条单元测试
 pnpm run test:ci       # CI 同款：额外生成 reports/junit.xml
-pnpm run test:coverage # 覆盖率门槛校验（70% lines/statements，50% functions）
-pnpm build             # vue-tsc 类型检查 + vite 生产构建（拦截 VITE_API_TOKEN）
+pnpm run test:coverage # 覆盖率门槛校验（80% lines/statements，60% functions）
+pnpm build             # vue-tsc 类型检查 + tsconfig.node 校验 + vite 生产构建（拦截 VITE_API_TOKEN）
 ```
 
 运行前提：
@@ -100,7 +100,7 @@ frontend/
 │   ├── types/               # 对齐后端 Pydantic schema 的类型定义
 │   ├── utils/               # assertions.ts / steps.ts / polling.ts / format.ts
 │   ├── views/               # dashboard / cases / generate / impact / tasks 五页
-│   └── test/                # vitest 全局 setup（单测位于 src/**/__tests__/，19 文件 113 用例）
+│   └── test/                # vitest 全局 setup（单测位于 src/**/__tests__/，24 文件 176 用例）
 ├── scripts/
 │   └── check-encoding.mjs   # UTF-8 编码与首行声明门禁脚本
 ├── deploy/nginx.conf        # 容器静态托管与同源反代配置

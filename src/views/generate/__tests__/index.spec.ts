@@ -304,4 +304,56 @@ describe('generate 终态判定', () => {
     expect(wrapper.find('.gen-progress__wait').text()).toContain('轮询超时')
     wrapper.unmount()
   })
+
+  it('文档预检覆盖空内容、超 2MB、非法格式、非对象、缺 paths 及合法 YAML 提交流程', async () => {
+    mocks.createGeneration.mockResolvedValue(makeTask('pending', null))
+    const wrapper = mountView()
+    await flushPromises()
+    const vm = wrapper.vm as unknown as {
+      docText: string
+      operationIdsText: string
+      handleFileChange: (f: { raw?: File }) => void
+      submitGenerate: () => Promise<void>
+    }
+
+    // 1. 文件上传超 2MB 拦截
+    vm.handleFileChange({ raw: { size: 2_000_001 } as File })
+    expect(mocks.error).toHaveBeenCalledWith(expect.stringContaining('2MB'))
+    mocks.error.mockClear()
+
+    // 2. 空文档 warning
+    vm.docText = '   '
+    await vm.submitGenerate()
+    expect(mocks.warning).toHaveBeenCalledWith(expect.stringContaining('粘贴或上传'))
+    mocks.warning.mockClear()
+
+    // 3. 非法 JSON/YAML 报错
+    vm.docText = ':::not-valid: ['
+    await vm.submitGenerate()
+    expect(mocks.error).toHaveBeenCalledWith(expect.stringContaining('合法 JSON'))
+    mocks.error.mockClear()
+
+    // 4. 非对象（数组）报错
+    vm.docText = '[1, 2, 3]'
+    await vm.submitGenerate()
+    expect(mocks.error).toHaveBeenCalledWith(expect.stringContaining('对象结构'))
+    mocks.error.mockClear()
+
+    // 5. 缺少 paths 字段报错
+    vm.docText = '{"openapi":"3.0.3"}'
+    await vm.submitGenerate()
+    expect(mocks.error).toHaveBeenCalledWith(expect.stringContaining('paths'))
+    mocks.error.mockClear()
+
+    // 6. 合法 YAML + 定向 operation_ids 正常提交
+    vm.docText = 'openapi: 3.0.3\npaths:\n  /ping:\n    get:\n      operationId: ping\n'
+    vm.operationIdsText = 'ping, listOrders, createOrder'
+    await vm.submitGenerate()
+    expect(mocks.createGeneration).toHaveBeenCalledWith(
+      expect.objectContaining({
+        operation_ids: ['ping', 'listOrders', 'createOrder'],
+      }),
+    )
+    wrapper.unmount()
+  })
 })

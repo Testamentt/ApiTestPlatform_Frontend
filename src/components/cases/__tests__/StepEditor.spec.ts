@@ -45,6 +45,7 @@ describe('StepEditor 组件', () => {
         stubs: {
           'el-button': ButtonStub,
           'el-input': InputStub,
+          'el-tooltip': { template: '<div><slot /></div>' },
           'el-select': { template: '<select><slot /></select>' },
           'el-option': true,
           'el-input-number': true,
@@ -194,5 +195,59 @@ describe('StepEditor 组件', () => {
     await flushPromises()
     expect(view.find('.step-editor__error').exists()).toBe(false)
     expect(view.emitted('validity-change')!.at(-1)![0]).toBe(true)
+  })
+
+  it('支持步骤上下移动、删除、角色切换自动移位与提取变量切换/删除', async () => {
+    const s1 = createDefaultStep('setup')
+    s1.name = '前置1'
+    s1.extract = [{ name: 'v1', source: 'body', path: 'data.id', required: false, default: 'abc' }]
+    const m1 = createDefaultStep('main')
+    m1.name = '主1'
+    m1.operation_id = 'op1'
+    const m2 = createDefaultStep('main')
+    m2.name = '主2'
+    const t1 = createDefaultStep('teardown')
+    t1.name = '清理1'
+
+    const view = mountStepEditor([s1, m1, m2, t1])
+    await flushPromises()
+
+    const vm = view.vm as unknown as {
+      moveStep: (idx: number, delta: -1 | 1) => void
+      removeStep: (idx: number) => void
+      onRoleChange: (idx: number) => void
+      removeExtract: (stepIdx: number, extIdx: number) => void
+      onExtractSourceChange: (ext: { source: string; path: string | null }) => void
+      onExtractRequiredChange: (ext: { required: boolean; default: unknown }) => void
+      localSteps: { name: string; role: string; extract?: { source: string; path: string | null; required: boolean; default: unknown }[] }[]
+    }
+
+    // 主1 与 主2 同区交换顺序
+    vm.moveStep(1, 1)
+    await flushPromises()
+    expect(vm.localSteps[1].name).toBe('主2')
+    expect(vm.localSteps[2].name).toBe('主1')
+
+    // 提取项切换 source 到 status_code 清空 path，切 required=true 清空 default，再删除提取项
+    const ext = vm.localSteps[0].extract![0]
+    ext.source = 'status_code'
+    vm.onExtractSourceChange(ext)
+    expect(ext.path).toBeNull()
+    ext.required = true
+    vm.onExtractRequiredChange(ext)
+    expect(ext.default).toBeNull()
+    vm.removeExtract(0, 0)
+    expect(vm.localSteps[0].extract).toBeNull()
+
+    // 角色切换：将主2 切为 teardown 自动移位到 teardown 区
+    vm.localSteps[1].role = 'teardown'
+    vm.onRoleChange(1)
+    await flushPromises()
+    expect(vm.localSteps.map((s) => s.role)).toEqual(['setup', 'main', 'teardown', 'teardown'])
+
+    // 删除多余的清理步骤
+    vm.removeStep(3)
+    await flushPromises()
+    expect(vm.localSteps).toHaveLength(3)
   })
 })

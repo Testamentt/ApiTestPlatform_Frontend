@@ -282,6 +282,7 @@ describe('任务列表轮询接线', () => {
     mocks.apiGet
       .mockResolvedValueOnce('<html><body>report-body</body></html>')
       .mockResolvedValueOnce('{"ok":true}')
+      .mockResolvedValueOnce('<testsuites/>')
       .mockRejectedValueOnce(new Error('404'))
 
     const origCreate = URL.createObjectURL
@@ -325,6 +326,11 @@ describe('任务列表轮询接线', () => {
       expect(createMock).toHaveBeenCalledTimes(1)
       expect(clickSpy).toHaveBeenCalledTimes(1)
       expect(revokeMock).toHaveBeenCalledWith('blob:mock-url')
+
+      // JUnit XML 导出同样成对调用 createObjectURL / revokeObjectURL
+      await vm.downloadReport(12, 'junit')
+      expect(createMock).toHaveBeenCalledTimes(2)
+      expect(revokeMock).toHaveBeenCalledTimes(2)
 
       // 异常请求不崩溃
       await vm.downloadReport(12, 'junit')
@@ -476,5 +482,48 @@ describe('任务列表轮询接线', () => {
     vm.selectedCaseIds = [1]
     await vm.submitCreate()
     expect(vm.filter.status).toBe('')
+  })
+
+  it('安全红线守卫：tasks 模板严禁 v-html，报告预览强制 sandbox="" 与 :srcdoc 绑定，且覆盖筛选分页与取消', async () => {
+    const fs = await import('node:fs')
+    const path = await import('node:path')
+    const src = fs.readFileSync(path.resolve(__dirname, '../index.vue'), 'utf-8')
+    expect(src).not.toMatch(/\bv-html\b/)
+    expect(src).not.toMatch(/\binnerHTML\b/)
+    expect(src).toContain('sandbox=""')
+    expect(src).toContain(':srcdoc="reportHtml"')
+
+    const runningTask = makeTask('running', 33)
+    mocks.listTasks.mockResolvedValue(pageOf([runningTask]))
+    mocks.listCases.mockResolvedValueOnce({
+      items: [{ id: 1, name: 'active-case', method: 'GET', path: '/tickets', status: 'active' }],
+      total: 1,
+      page: 1,
+      page_size: 100,
+    })
+    mocks.confirm.mockResolvedValueOnce('confirm')
+    mocks.cancelTask.mockResolvedValueOnce(makeTask('failed', 33))
+
+    mountView()
+    await flushPromises()
+    const vm = wrapper!.vm as unknown as {
+      onSearch: () => void
+      onPageChange: (p: number) => void
+      onSizeChange: (s: number) => void
+      openCreate: () => Promise<void>
+      onCancel: (row: Task) => Promise<void>
+      filter: { page: number; page_size: number }
+      createVisible: boolean
+    }
+    vm.onPageChange(2)
+    expect(vm.filter.page).toBe(2)
+    vm.onSizeChange(50)
+    expect(vm.filter.page_size).toBe(50)
+    expect(vm.filter.page).toBe(1)
+    vm.onSearch()
+    await vm.openCreate()
+    expect(vm.createVisible).toBe(true)
+    await vm.onCancel(runningTask)
+    expect(mocks.cancelTask).toHaveBeenCalledWith(33)
   })
 })
